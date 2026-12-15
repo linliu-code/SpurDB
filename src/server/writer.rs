@@ -39,6 +39,7 @@ pub async fn prepare(
         schema_version: config.sink.schema_version,
         compression: codec,
         ablate,
+        sort_by_trace: config.batch.sort_by_trace,
     };
     let uploads = Arc::new(crate::writer::upload_limiter::UploadLimiter::new(
         config.sink.max_in_flight_file_uploads,

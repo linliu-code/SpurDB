@@ -57,6 +57,8 @@ pub struct WorkerConfig {
     pub schema_version: SchemaVersion,
     pub compression: Compression,
     pub ablate: crate::writer::diagnostics::ablate::Ablate,
+    /// `SPURDB_WRITER_SORT_BY_TRACE`: sort each flush by (trace_id, start_time, span_id).
+    pub sort_by_trace: bool,
 }
 
 impl Default for WorkerConfig {
@@ -70,6 +72,7 @@ impl Default for WorkerConfig {
             schema_version: SchemaVersion::default(),
             compression: Compression::ZSTD(Default::default()),
             ablate: crate::writer::diagnostics::ablate::Ablate::Off,
+            sort_by_trace: false,
         }
     }
 }
@@ -525,7 +528,14 @@ impl Worker {
             {
                 return Ok(());
             }
-            for (day, batches) in crate::writer::partition::split_by_day(&[batch.batch])? {
+            let batch = if self.shared.config.sort_by_trace {
+                crate::common::telemetry::time_sink_stage("sort", || {
+                    crate::writer::partition::sort_by_trace(batch.batch)
+                })?
+            } else {
+                batch.batch
+            };
+            for (day, batches) in crate::writer::partition::split_by_day(&[batch])? {
                 let name = format!(
                     "traces-{}-{}-{sequence:010}.parquet",
                     self.shared.writer_id, self.index
@@ -690,6 +700,128 @@ mod tests {
                 .unwrap()
                 .len(),
             QUEUE_CAPACITY + 1
+        );
+    }
+
+    /// Records the trace_id / span_id order of every batch handed to the encoder.
+    struct OrderRecorder {
+        writer: ParquetWriter,
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    #[async_trait::async_trait]
+    impl TableWriter for OrderRecorder {
+        fn encode(&self, input: EncodeInput<'_>) -> Result<EncodedFile, SinkError> {
+            use arrow::array::{Array, StringArray};
+            let mut seen = self.seen.lock().unwrap();
+            for batch in input.batches {
+                let col = |i: usize| {
+                    batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .clone()
+                };
+                let (traces, spans) = (
+                    col(crate::common::schema::col::TRACE_ID),
+                    col(crate::common::schema::col::SPAN_ID),
+                );
+                for row in 0..traces.len() {
+                    seen.push((traces.value(row).to_string(), spans.value(row).to_string()));
+                }
+            }
+            drop(seen);
+            self.writer.encode(input)
+        }
+        async fn persist(&self, file: EncodedFile) -> Result<(), SinkError> {
+            self.writer.persist(file).await
+        }
+    }
+
+    async fn flush_order(sort_by_trace: bool) -> Vec<(String, String)> {
+        let recorder = Arc::new(OrderRecorder {
+            writer: ParquetWriter::new(Arc::new(ObjectStorage::with_store(
+                Arc::new(object_store::memory::InMemory::new()),
+                ObjectPath::from("run"),
+            ))),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let writer = Workers::with_table_writer(
+            recorder.clone(),
+            WorkerConfig {
+                threads: 1,
+                max_delay: Duration::from_secs(60),
+                max_buffered_bytes: None,
+                sort_by_trace,
+                ..WorkerConfig::default()
+            },
+        )
+        .unwrap();
+        // Arrival order interleaves three traces. t1's two spans share a start time, so
+        // span_id has to break the tie; t3's start_time order is the reverse of its span_id order.
+        let arrival = [
+            ("t3", "a", 5_000),
+            ("t2", "s1", 3_000),
+            ("t1", "s2", 2_000),
+            ("t3", "b", 4_000),
+            ("t2", "s0", 1_000),
+            ("t1", "s1", 2_000),
+        ];
+        let (completion, _) = oneshot::channel();
+        writer.inner.queues[0]
+            .send(Request::Append(Append {
+                spans: arrival
+                    .iter()
+                    .map(|(t, s, start)| Span {
+                        trace_id: (*t).into(),
+                        span_id: (*s).into(),
+                        name: "op".into(),
+                        start_time_unix_nano: *start,
+                        ..Default::default()
+                    })
+                    .collect(),
+                written_at: 1,
+                event_bytes: 100,
+                reservation: writer.inner.shared.budget.reserve(100).unwrap(),
+                completion,
+            }))
+            .await
+            .unwrap();
+        writer.drain().await.unwrap();
+        let seen = recorder.seen.lock().unwrap().clone();
+        seen
+    }
+
+    #[tokio::test]
+    async fn flush_is_sorted_by_trace_start_time_and_span_only_when_enabled() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(t, s)| (t.to_string(), s.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            flush_order(false).await,
+            pairs(&[
+                ("t3", "a"),
+                ("t2", "s1"),
+                ("t1", "s2"),
+                ("t3", "b"),
+                ("t2", "s0"),
+                ("t1", "s1"),
+            ]),
+            "off: arrival order is kept"
+        );
+        assert_eq!(
+            flush_order(true).await,
+            pairs(&[
+                ("t1", "s1"),
+                ("t1", "s2"),
+                ("t2", "s0"),
+                ("t2", "s1"),
+                ("t3", "b"),
+                ("t3", "a"),
+            ]),
+            "on: sorted by trace_id, then start_time, then span_id"
         );
     }
 }

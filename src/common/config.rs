@@ -67,6 +67,8 @@ pub struct BatchTuning {
     pub max_bytes: usize,
     /// `SPURDB_MAX_BUFFERED_BYTES`
     pub max_buffered_bytes: Option<usize>,
+    /// `SPURDB_WRITER_SORT_BY_TRACE`
+    pub sort_by_trace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +192,7 @@ impl Config {
                 max_delay: Duration::from_millis(parse("SPURDB_WRITER_BATCH_TIMEOUT_MS", 250)?),
                 max_bytes: parse("SPURDB_BATCH_MAX_BYTES", 128 * 1024 * 1024)?,
                 max_buffered_bytes: buffered_ceiling()?,
+                sort_by_trace: on_off("SPURDB_WRITER_SORT_BY_TRACE", false)?,
             },
             sink: SinkConfig {
                 max_in_flight_file_uploads: parse(
@@ -218,12 +221,13 @@ impl Config {
     /// One-line startup summary.
     pub fn summary(&self) -> String {
         format!(
-            "addr={} out={} batch={}ms/{}B compression={:?} \
+            "addr={} out={} batch={}ms/{}B sort_by_trace={} compression={:?} \
              max_body={} rate_limit={}/s burst {} otlp={} multipart={}",
             self.server.addr,
             self.sink.table.url(),
             self.batch.max_delay.as_millis(),
             self.batch.max_bytes,
+            self.batch.sort_by_trace,
             self.sink.compression,
             match self.limits.max_body_bytes {
                 Some(b) => format!("{b}B"),
@@ -1016,6 +1020,7 @@ mod tests {
             "SPURDB_ICEBERG_COMMIT_TIMEOUT_MS",
             "SPURDB_WRITER_BATCH_TIMEOUT_MS",
             "SPURDB_BATCH_MAX_BYTES",
+            "SPURDB_WRITER_SORT_BY_TRACE",
             "SPURDB_TRACE_TABLE_COMPRESSION",
             "SPURDB_MAX_BODY_BYTES",
             "SPURDB_MAX_IN_FLIGHT_BYTES",

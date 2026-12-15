@@ -123,6 +123,7 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_WRITER_NUM_IO_THREADS` | effective core count | Async I/O threads for request handling and uploads, shared by every service in the process |
 | `SPURDB_BATCH_MAX_BYTES` | `134217728` (128 MiB) | Buffered bytes per worker that trigger a flush |
 | `SPURDB_WRITER_BATCH_TIMEOUT_MS` | `250` | Flush a non-empty batch after this long, whatever its size. Encoding and upload take additional time |
+| `SPURDB_WRITER_SORT_BY_TRACE` | `off` | `on` sorts each flush by `trace_id`, `start_time`, `span_id` before encoding, so one trace's rows are adjacent in the file. Stored rows are unchanged. Sorting covers one flush only, so a trace whose spans arrive across many flushes stays split. Its CPU is reported as the `sort` stage |
 | `SPURDB_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest decompressed write request. `off` removes the limit |
 | `SPURDB_MAX_IN_FLIGHT_BYTES` | 10% of effective memory | Total body bytes of requests being handled at once. `off` removes the limit. One request larger than the budget can run when the writer is idle |
 | `SPURDB_MAX_BUFFERED_BYTES` | 10% of effective memory | Queued, buffered and flushing bytes at which the writer pushes back on new requests. `off` removes the limit. It is not a process memory cap |

@@ -35,6 +35,27 @@ fn start_times(batch: &RecordBatch) -> Result<&TimestampMicrosecondArray, SinkEr
         .ok_or_else(|| SinkError::Encode("partition: batch has no Timestamp(µs) start_time".into()))
 }
 
+/// Reorders a flush by (trace_id, start_time, span_id) so one trace's rows sit on adjacent pages,
+/// where the codec can see the history its LLM calls resend. Rows are unchanged; only order moves.
+pub fn sort_by_trace(batch: RecordBatch) -> Result<RecordBatch, SinkError> {
+    use arrow::compute::{lexsort_to_indices, take_record_batch, SortColumn};
+    let key = |name: &str| {
+        let values = batch
+            .column_by_name(name)
+            .ok_or_else(|| SinkError::Encode(format!("sort by trace: batch has no {name}")))?;
+        Ok::<_, SinkError>(SortColumn {
+            values: values.clone(),
+            options: None,
+        })
+    };
+    let order = lexsort_to_indices(
+        &[key("trace_id")?, key("start_time")?, key("span_id")?],
+        None,
+    )
+    .map_err(|e| SinkError::Encode(format!("sort by trace: {e}")))?;
+    take_record_batch(&batch, &order).map_err(|e| SinkError::Encode(format!("sort by trace: {e}")))
+}
+
 pub fn split_by_day(
     batches: &[RecordBatch],
 ) -> Result<Vec<(NaiveDate, Vec<RecordBatch>)>, SinkError> {
