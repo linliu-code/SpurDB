@@ -50,5 +50,22 @@
     "src/common/types/bignum.cpp",
     "extension/icu/collation/generated/collation_data.cpp",
     "extension/icu/datetime/generated/tz_data.cpp"
+  ],
+  "generated_data_sources": [
+    {
+      "file": "extension/icu/collation/generated/collation_data.cpp",
+      "sources": [
+        "https://github.com/unicode-org/cldr/blob/release-48/LICENSE",
+        "https://www.unicode.org/Public/17.0.0/ucd/ReadMe.txt",
+        "https://www.unicode.org/license.txt"
+      ]
+    },
+    {
+      "file": "extension/icu/datetime/generated/tz_data.cpp",
+      "sources": [
+        "https://github.com/unicode-org/icu-data/blob/main/tzdata/icunew/2026f/44/zoneinfo64.txt",
+        "https://github.com/unicode-org/icu-data/blob/main/LICENSE"
+      ]
+    }
   ]
 }
