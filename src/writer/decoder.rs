@@ -5,7 +5,6 @@
 
 use crate::writer::otlp::{hex, AnyValue, Attrs, Span, SpanEvent};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value as J};
-use std::collections::HashMap;
 
 mod json;
 
