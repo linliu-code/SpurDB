@@ -2,7 +2,8 @@ These notices cover libduckdb-sys's bundled duckdb.tar.gz: its third_party
 directories, license files elsewhere in the tree (ALP), and code in src/ that
 names its origin only in prose (robin-hood-hashing, calccrypto's uint128_t,
 tomykaira's base64, PostgreSQL's interval_mul, CPython's long-to-decimal
-conversion, Apache Arrow nanoarrow). Cargo license scanners do
+conversion, Apache Arrow nanoarrow), and the Unicode Consortium data the icu
+extension's generated tables come from. Cargo license scanners do
 not inspect that archive. duckdb.sh also prints the notices embedded in the
 archive's source files (scripts/licenses/source-notices.py).
 
