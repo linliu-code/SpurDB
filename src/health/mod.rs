@@ -154,45 +154,95 @@ pub(crate) async fn run(location: &str, json: bool, trend: bool) -> Result<()> {
 
 fn text(report: &serde_json::Value) -> String {
     use std::fmt::Write;
-    let mut out = String::new();
-    let _ = writeln!(out, "table: {}", report["table"].as_str().unwrap_or(""));
-    let _ = writeln!(out, "snapshot: {}", report["snapshot_id"]);
-    for (name, value) in report["metrics"].as_object().into_iter().flatten() {
-        let _ = writeln!(out, "  {name}: {value}");
-    }
+    let m = &report["metrics"];
+    let n = |k: &str| m[k].as_u64().unwrap_or(0);
+    let table = report["table"].as_str().unwrap_or("");
+    let name = table
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(table);
     let findings = report["findings"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
     if findings.is_empty() {
-        let _ = writeln!(out, "no findings");
+        let _ = writeln!(out, "{name}: healthy, no findings");
+    } else {
+        let checks: Vec<_> = findings
+            .iter()
+            .filter_map(|f| f["check"].as_str())
+            .collect();
+        let s = if findings.len() == 1 { "" } else { "s" };
+        let _ = writeln!(
+            out,
+            "{name}: {} finding{s} ({})",
+            findings.len(),
+            checks.join(", ")
+        );
     }
     for f in &findings {
         let _ = writeln!(
             out,
-            "[{}] {}: {}\n    recommendation: {}",
+            "\n{} {}\n  {}\n  fix: {}",
             f["severity"].as_str().unwrap_or(""),
             f["check"].as_str().unwrap_or(""),
             f["evidence"].as_str().unwrap_or(""),
             f["recommendation"].as_str().unwrap_or("")
         );
     }
-    let trend = &report["trend"];
-    if let Some(changes) = trend["metrics"].as_object() {
-        let _ = writeln!(
-            out,
-            "trend since {}:",
-            trend["since"].as_str().unwrap_or("?")
-        );
-        for (name, c) in changes {
-            let change = c["change"]
-                .as_i64()
-                .map_or("n/a".to_string(), |d| format!("{d:+}"));
-            let _ = writeln!(out, "  {name}: {} -> {} ({change})", c["from"], c["to"]);
-        }
-    } else if let Some(note) = trend["note"].as_str().or(trend["error"].as_str()) {
-        let _ = writeln!(out, "trend: {note}");
-    }
     let _ = writeln!(
         out,
-        "history: {}",
+        "\nfiles      {} data files, {} records, {}; median file {}, largest {}",
+        count(n("data_files")),
+        count(n("records")),
+        bytes(n("total_bytes")),
+        bytes(n("median_file_bytes")),
+        bytes(n("max_file_bytes"))
+    );
+    let _ = writeln!(
+        out,
+        "snapshots  {}, oldest {}; {} manifests, average {}",
+        count(n("snapshots")),
+        age(n("oldest_snapshot_age_secs")),
+        count(n("manifests")),
+        bytes(n("avg_manifest_bytes"))
+    );
+    let _ = writeln!(
+        out,
+        "layout     {} partitions, largest {}, median {}; {} delete files",
+        count(n("partitions")),
+        bytes(n("max_partition_bytes")),
+        bytes(n("median_partition_bytes")),
+        count(n("delete_files"))
+    );
+    let trend = &report["trend"];
+    if let Some(changes) = trend["metrics"].as_object() {
+        let since = trend["since"].as_str().unwrap_or("?");
+        let moved: Vec<_> = changes
+            .iter()
+            .filter(|(_, c)| c["change"].as_i64() != Some(0))
+            .collect();
+        if moved.is_empty() {
+            let _ = writeln!(out, "\ntrend since {since}: no change");
+        } else {
+            let _ = writeln!(out, "\ntrend since {since}:");
+        }
+        for (name, c) in moved {
+            let (from, to) = (c["from"].as_u64(), c["to"].as_u64());
+            let change = c["change"].as_i64().map_or("n/a".to_string(), |d| {
+                let sign = if d < 0 { "-" } else { "+" };
+                format!("{sign}{}", metric(name, d.unsigned_abs()))
+            });
+            let show = |v: Option<u64>| v.map_or("n/a".to_string(), |v| metric(name, v));
+            let _ = writeln!(out, "  {name}: {} -> {} ({change})", show(from), show(to));
+        }
+    } else if let Some(note) = trend["note"].as_str().or(trend["error"].as_str()) {
+        let _ = writeln!(out, "\ntrend: {note}");
+    }
+    let _ = writeln!(out, "\ntable      {table}");
+    let _ = writeln!(out, "snapshot   {}", report["snapshot_id"]);
+    let _ = writeln!(
+        out,
+        "history    {}",
         report["history"]["detail"].as_str().unwrap_or("")
     );
     for line in report["next_steps"].as_array().into_iter().flatten() {
@@ -201,9 +251,134 @@ fn text(report: &serde_json::Value) -> String {
     out
 }
 
+fn metric(name: &str, v: u64) -> String {
+    if name.ends_with("_bytes") {
+        bytes(v)
+    } else if name.ends_with("_secs") {
+        age(v)
+    } else {
+        count(v)
+    }
+}
+
+fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
+fn age(secs: u64) -> String {
+    let (n, unit) = match secs {
+        s if s >= 86_400 => (s / 86_400, "day"),
+        s if s >= 3_600 => (s / 3_600, "hour"),
+        s => (s / 60, "minute"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(findings: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "table": "file:///wh/db/events",
+            "snapshot_id": 7,
+            "metrics": {"data_files": 14050, "records": 17357, "total_bytes": 296710371,
+                "median_file_bytes": 20439, "max_file_bytes": 24880, "snapshots": 2359,
+                "oldest_snapshot_age_secs": 86481, "manifests": 4924, "avg_manifest_bytes": 10645,
+                "partitions": 4, "max_partition_bytes": 122306721, "median_partition_bytes": 64638326,
+                "delete_files": 0},
+            "findings": findings,
+            "history": {"detail": "off"},
+            "next_steps": ["last line"],
+        })
+    }
+
+    #[test]
+    fn text_leads_with_the_verdict_then_findings_then_readable_metrics() {
+        let out = text(&report(serde_json::json!([
+            {"check": "small_files", "severity": "warning", "evidence": "e1", "recommendation": "r1"},
+            {"check": "manifest_bloat", "severity": "warning", "evidence": "e2", "recommendation": "r2"},
+        ])));
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(
+            lines[0], "events: 2 findings (small_files, manifest_bloat)",
+            "{out}"
+        );
+        assert_eq!(
+            lines[1..5],
+            ["", "warning small_files", "  e1", "  fix: r1"],
+            "{out}"
+        );
+        let files = out.find("files ").unwrap();
+        assert!(out.find("fix: r2").unwrap() < files, "{out}");
+        assert!(
+            out.contains("14,050 data files, 17,357 records, 283.0 MB; median file 20.0 KB"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2,359, oldest 1 day; 4,924 manifests"),
+            "{out}"
+        );
+        assert_eq!(lines.last(), Some(&"last line"), "{out}");
+    }
+
+    #[test]
+    fn trend_shows_only_what_moved_in_readable_units() {
+        let mut r = report(serde_json::json!([]));
+        r["trend"] = serde_json::json!({"since": "t0", "metrics": {
+            "data_files": {"from": 14050, "to": 14228, "change": 178},
+            "total_bytes": {"from": 2 << 20, "to": 1 << 20, "change": -(1 << 20)},
+            "delete_files": {"from": 0, "to": 0, "change": 0},
+        }});
+        let out = text(&r);
+        assert!(out.contains("trend since t0:\n  data_files: 14,050 -> 14,228 (+178)\n  total_bytes: 2.0 MB -> 1.0 MB (-1.0 MB)\n"), "{out}");
+        assert!(!out.contains("delete_files:"), "{out}");
+    }
+
+    #[test]
+    fn a_table_with_no_findings_says_healthy() {
+        let out = text(&report(serde_json::json!([])));
+        assert_eq!(
+            out.lines().next(),
+            Some("events: healthy, no findings"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn units_are_human_readable() {
+        assert_eq!(count(1_234_567), "1,234,567");
+        assert_eq!(count(999), "999");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(16 << 20), "16.0 MB");
+        assert_eq!(age(3 * 86_400), "3 days");
+        assert_eq!(age(7_200), "2 hours");
+        assert_eq!(metric("total_bytes", 3 << 20), "3.0 MB");
+        assert_eq!(metric("oldest_snapshot_age_secs", 86_400), "1 day");
+        assert_eq!(metric("data_files", 14_228), "14,228");
+    }
 
     #[test]
     fn metadata_version_reads_both_naming_schemes() {
