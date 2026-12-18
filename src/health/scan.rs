@@ -28,6 +28,7 @@ pub(crate) struct Metrics {
     pub partitions: u64,
     pub max_partition_bytes: u64,
     pub mean_partition_bytes: u64,
+    pub median_partition_bytes: u64,
 }
 
 #[derive(Default)]
@@ -79,9 +80,19 @@ impl Tally {
             partitions,
             max_partition_bytes: self.partition_bytes.values().copied().max().unwrap_or(0),
             mean_partition_bytes: total_bytes.checked_div(partitions).unwrap_or(0),
+            median_partition_bytes: lower_median(self.partition_bytes.values().copied().collect()),
             ..Metrics::default()
         }
     }
+}
+
+/// The lower middle value, so with two partitions the smaller one is the baseline.
+fn lower_median(mut values: Vec<u64>) -> u64 {
+    values.sort_unstable();
+    values
+        .get(values.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The current snapshot cannot be expired, so an idle table's only snapshot is not "old".

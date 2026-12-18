@@ -32,7 +32,10 @@ fn warn(check: &'static str, evidence: String, recommendation: &'static str) -> 
 
 pub(crate) fn evaluate(m: &Metrics) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if m.files_under_16mb * 100 > m.data_files * SMALL_FILES_MAX_SHARE_PCT {
+    // More small files than partitions means some partition has two to merge.
+    if m.files_under_16mb * 100 > m.data_files * SMALL_FILES_MAX_SHARE_PCT
+        && m.files_under_16mb > m.partitions
+    {
         findings.push(warn(
             "small_files",
             format!(
@@ -73,12 +76,13 @@ pub(crate) fn evaluate(m: &Metrics) -> Vec<Finding> {
             "compact to apply deletes (rewrite_data_files, rewrite_position_delete_files)",
         ));
     }
-    if m.max_partition_bytes > m.mean_partition_bytes * MAX_PARTITION_SKEW {
+    // Not the mean: max/mean is at most the partition count, so 10x needs 11 partitions.
+    if m.max_partition_bytes > m.median_partition_bytes * MAX_PARTITION_SKEW {
         findings.push(warn(
             "partition_skew",
             format!(
-                "largest of {} partitions holds {} bytes; mean {} bytes",
-                m.partitions, m.max_partition_bytes, m.mean_partition_bytes
+                "largest of {} partitions holds {} bytes; median {} bytes",
+                m.partitions, m.max_partition_bytes, m.median_partition_bytes
             ),
             "review the partition spec, or compact the largest partition",
         ));
@@ -99,6 +103,7 @@ mod tests {
             partitions: 4,
             max_partition_bytes: 1_000,
             mean_partition_bytes: 1_000,
+            median_partition_bytes: 1_000,
             ..Metrics::default()
         }
     }
@@ -116,9 +121,13 @@ mod tests {
 
     #[test]
     fn each_check_fires_just_above_its_threshold() {
-        let cases: [(&str, Set); 6] = [
+        let cases: [(&str, Set); 7] = [
             ("small_files", |m, above| {
                 m.files_under_16mb = if above { 51 } else { 50 }
+            }),
+            ("small_files", |m, above| {
+                m.files_under_16mb = 100;
+                m.partitions = if above { 99 } else { 100 };
             }),
             ("snapshot_growth", |m, above| {
                 m.snapshots = if above { 101 } else { 100 }
@@ -143,5 +152,38 @@ mod tests {
             assert!(fired(below).is_empty(), "{check} fired at its threshold");
             assert_eq!(fired(above), [check], "{check} silent above its threshold");
         }
+    }
+
+    #[test]
+    fn small_daily_table_is_not_a_small_files_problem() {
+        // One small file per day partition: nothing to merge (2.3 MB table, 7 days).
+        let m = Metrics {
+            data_files: 7,
+            files_under_16mb: 7,
+            partitions: 7,
+            max_partition_bytes: 338_999,
+            mean_partition_bytes: 337_977,
+            median_partition_bytes: 337_959,
+            snapshots: 7,
+            manifests: 7,
+            ..Metrics::default()
+        };
+        assert!(fired(m).is_empty());
+    }
+
+    #[test]
+    fn one_hot_partition_among_five_is_skew() {
+        // 97% of rows in one of 5 partitions; max/mean was 4.85 and never fired.
+        let m = Metrics {
+            data_files: 5,
+            partitions: 5,
+            max_partition_bytes: 4_560_654,
+            mean_partition_bytes: 941_294,
+            median_partition_bytes: 36_458,
+            snapshots: 1,
+            manifests: 1,
+            ..Metrics::default()
+        };
+        assert_eq!(fired(m), ["partition_skew"]);
     }
 }
