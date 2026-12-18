@@ -201,7 +201,7 @@ jobs:
 
       # The engine tests download DuckDB's iceberg/icu/httpfs/aws extensions.
       - name: cargo test (read path)
-        run: cargo test --no-default-features --features duckdb-engine,dashboard --lib server && cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service && cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests && cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server
+        run: cargo test --no-default-features --features duckdb-engine,dashboard --lib server && cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service && cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests && cargo test --no-default-features --features duckdb-engine,dashboard --lib health && cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server --test health
 
   # Every dependency is public: a clone with no GitHub credentials must fetch it.
   # Fetching is the proof; the other jobs compile every target.

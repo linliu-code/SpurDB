@@ -589,7 +589,7 @@ fn iceberg_config(location: &TableLocation) -> Result<Option<IcebergConfig>, Con
 }
 
 /// `file://` URL of `path`, resolved against the current directory.
-fn file_url(path: &std::path::Path) -> Result<String, ConfigError> {
+pub(crate) fn file_url(path: &std::path::Path) -> Result<String, ConfigError> {
     let cwd = std::env::current_dir().map_err(|e| ConfigError::OutOfRange {
         var: STORAGE_PATH,
         message: format!("the current directory is unreadable: {e}"),

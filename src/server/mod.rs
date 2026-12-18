@@ -24,6 +24,11 @@ enum Command {
         url: String,
         seed: String,
     },
+    Health {
+        table: String,
+        json: bool,
+        trend: bool,
+    },
     Help,
 }
 
@@ -39,6 +44,14 @@ Commands:
   load-sample-traces [--num-traces 100] [--url http://127.0.0.1:4318] [--seed 1]
       Sends synthetic agent traces (100 by default, about 1,000 spans; at most 10000) as standard OTLP
       to a running server.
+  health TABLE [--json] [--trend]
+      Reads TABLE's Iceberg metadata and prints its health. TABLE is a metadata.json path or URL, a
+      local table directory (its highest-versioned metadata file, which may be uncommitted if a
+      catalog commit failed), or catalog.namespace.table in the REST catalog at
+      SPURDB_ICEBERG_CATALOG_URI (with SPURDB_ICEBERG_CATALOG=rest; no auth or warehouse is sent,
+      and the catalog part is only a label). Each run
+      is written as a span to a SpurDB writer at SPURDB_WRITER_HOST when one is running; --trend
+      compares against the last run, read from SPURDB_QUERY_HOST.
   help
       Prints this help.";
 
@@ -52,6 +65,7 @@ fn command(args: &[String]) -> Result<Command> {
         [arg] if is_help(arg) => Ok(Command::Help),
         [cmd, rest @ ..] if cmd == "start-server" => start_server(rest),
         [cmd, rest @ ..] if cmd == "load-sample-traces" => load_sample_traces(rest),
+        [cmd, rest @ ..] if cmd == "health" => health(rest),
         [cmd, ..] => Err(format!("unknown command {cmd}; use spurdb --help").into()),
     }
 }
@@ -156,6 +170,24 @@ fn load_sample_traces(flags: &[String]) -> Result<Command> {
     })
 }
 
+fn health(args: &[String]) -> Result<Command> {
+    let (mut table, mut json, mut trend) = (None, false, false);
+    for arg in args {
+        match arg.as_str() {
+            a if is_help(a) => return Ok(Command::Help),
+            "--json" => json = true,
+            "--trend" => trend = true,
+            a if a.starts_with("--") => {
+                return Err(format!("unknown health flag {a}; use spurdb --help").into())
+            }
+            a if table.is_none() => table = Some(a.to_string()),
+            a => return Err(format!("unexpected argument {a}; use spurdb --help").into()),
+        }
+    }
+    let table = table.ok_or("health needs a TABLE; use spurdb --help")?;
+    Ok(Command::Health { table, json, trend })
+}
+
 pub fn main() -> std::process::ExitCode {
     match real_main() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -199,6 +231,13 @@ fn real_main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::Health { table, json, trend } = &command {
+        crate::common::config::ensure_aws_region();
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(crate::health::run(table, *json, *trend));
+    }
     crate::common::config::ensure_aws_region();
     let workers = if matches!(command, Command::StartServer { write: true, .. }) {
         crate::common::compute_resources::check_env()?;
@@ -221,7 +260,9 @@ fn real_main() -> Result<()> {
                 write,
                 read,
             } => run(&storage_path, write, read).await,
-            Command::LoadSampleTraces { .. } | Command::Help => unreachable!(),
+            Command::LoadSampleTraces { .. } | Command::Health { .. } | Command::Help => {
+                unreachable!()
+            }
         }
     })
 }

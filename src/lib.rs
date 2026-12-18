@@ -13,6 +13,9 @@
 #[cfg(all(feature = "duckdb-engine", feature = "dashboard"))]
 pub mod server;
 
+#[cfg(all(feature = "duckdb-engine", feature = "dashboard"))]
+pub(crate) mod health;
+
 #[cfg(feature = "test-util")]
 pub mod common;
 #[cfg(not(feature = "test-util"))]

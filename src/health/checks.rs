@@ -1,0 +1,147 @@
+// Copyright 2026 Onehouse, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use serde::Serialize;
+
+use super::scan::Metrics;
+
+// Starting guesses from the design, not sourced; tune on real tables.
+const SMALL_FILES_MAX_SHARE_PCT: u64 = 50;
+const MAX_SNAPSHOTS: u64 = 100;
+const MAX_SNAPSHOT_AGE_SECS: u64 = 7 * 24 * 3600;
+const MAX_MANIFESTS: u64 = 100;
+const MAX_DELETE_FILES_PCT: u64 = 10;
+const MAX_PARTITION_SKEW: u64 = 10;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Finding {
+    pub check: &'static str,
+    pub severity: &'static str,
+    pub evidence: String,
+    pub recommendation: &'static str,
+}
+
+fn warn(check: &'static str, evidence: String, recommendation: &'static str) -> Finding {
+    Finding {
+        check,
+        severity: "warning",
+        evidence,
+        recommendation,
+    }
+}
+
+pub(crate) fn evaluate(m: &Metrics) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if m.files_under_16mb * 100 > m.data_files * SMALL_FILES_MAX_SHARE_PCT {
+        findings.push(warn(
+            "small_files",
+            format!(
+                "{} of {} data files are under 16 MB; median {} bytes, max {} bytes",
+                m.files_under_16mb, m.data_files, m.median_file_bytes, m.max_file_bytes
+            ),
+            "compact data files toward the 128 MB target (rewrite_data_files)",
+        ));
+    }
+    if m.snapshots > MAX_SNAPSHOTS || m.oldest_snapshot_age_secs > MAX_SNAPSHOT_AGE_SECS {
+        findings.push(warn(
+            "snapshot_growth",
+            format!(
+                "{} snapshots retained; oldest is {} days old",
+                m.snapshots,
+                m.oldest_snapshot_age_secs / 86_400
+            ),
+            "expire old snapshots (expire_snapshots)",
+        ));
+    }
+    if m.manifests > MAX_MANIFESTS {
+        findings.push(warn(
+            "manifest_bloat",
+            format!(
+                "{} manifests in the current snapshot; average {} bytes",
+                m.manifests, m.avg_manifest_bytes
+            ),
+            "rewrite manifests (rewrite_manifests)",
+        ));
+    }
+    if m.delete_files * 100 > m.data_files * MAX_DELETE_FILES_PCT {
+        findings.push(warn(
+            "delete_files",
+            format!(
+                "{} delete files for {} data files",
+                m.delete_files, m.data_files
+            ),
+            "compact to apply deletes (rewrite_data_files, rewrite_position_delete_files)",
+        ));
+    }
+    if m.max_partition_bytes > m.mean_partition_bytes * MAX_PARTITION_SKEW {
+        findings.push(warn(
+            "partition_skew",
+            format!(
+                "largest of {} partitions holds {} bytes; mean {} bytes",
+                m.partitions, m.max_partition_bytes, m.mean_partition_bytes
+            ),
+            "review the partition spec, or compact the largest partition",
+        ));
+    }
+    findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn healthy() -> Metrics {
+        Metrics {
+            data_files: 100,
+            files_under_16mb: 0,
+            snapshots: 1,
+            manifests: 1,
+            partitions: 4,
+            max_partition_bytes: 1_000,
+            mean_partition_bytes: 1_000,
+            ..Metrics::default()
+        }
+    }
+
+    type Set = fn(&mut Metrics, bool);
+
+    fn fired(m: Metrics) -> Vec<&'static str> {
+        evaluate(&m).into_iter().map(|f| f.check).collect()
+    }
+
+    #[test]
+    fn baseline_is_silent() {
+        assert!(fired(healthy()).is_empty());
+    }
+
+    #[test]
+    fn each_check_fires_just_above_its_threshold() {
+        let cases: [(&str, Set); 6] = [
+            ("small_files", |m, above| {
+                m.files_under_16mb = if above { 51 } else { 50 }
+            }),
+            ("snapshot_growth", |m, above| {
+                m.snapshots = if above { 101 } else { 100 }
+            }),
+            ("snapshot_growth", |m, above| {
+                m.oldest_snapshot_age_secs = MAX_SNAPSHOT_AGE_SECS + u64::from(above)
+            }),
+            ("manifest_bloat", |m, above| {
+                m.manifests = if above { 101 } else { 100 }
+            }),
+            ("delete_files", |m, above| {
+                m.delete_files = if above { 11 } else { 10 }
+            }),
+            ("partition_skew", |m, above| {
+                m.max_partition_bytes = if above { 10_001 } else { 10_000 }
+            }),
+        ];
+        for (check, set) in cases {
+            let (mut below, mut above) = (healthy(), healthy());
+            set(&mut below, false);
+            set(&mut above, true);
+            assert!(fired(below).is_empty(), "{check} fired at its threshold");
+            assert_eq!(fired(above), [check], "{check} silent above its threshold");
+        }
+    }
+}

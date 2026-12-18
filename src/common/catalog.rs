@@ -63,7 +63,7 @@ fn opendal_factory(
     ))
 }
 
-fn storage_factory(shared_credential: bool) -> Arc<dyn iceberg::io::StorageFactory> {
+pub(crate) fn storage_factory(shared_credential: bool) -> Arc<dyn iceberg::io::StorageFactory> {
     Arc::new(opendal_factory(shared_credential))
 }
 
