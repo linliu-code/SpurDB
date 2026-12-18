@@ -46,12 +46,13 @@ pub(crate) fn evaluate(m: &Metrics) -> Vec<Finding> {
         ));
     }
     if m.snapshots > MAX_SNAPSHOTS || m.oldest_snapshot_age_secs > MAX_SNAPSHOT_AGE_SECS {
+        let days = m.oldest_snapshot_age_secs / 86_400;
         findings.push(warn(
             "snapshot_growth",
             format!(
-                "{} snapshots retained; oldest is {} days old",
+                "{} snapshots retained; oldest is {days} {} old",
                 m.snapshots,
-                m.oldest_snapshot_age_secs / 86_400
+                if days == 1 { "day" } else { "days" }
             ),
             "expire old snapshots (expire_snapshots)",
         ));
@@ -112,6 +113,26 @@ mod tests {
 
     fn fired(m: Metrics) -> Vec<&'static str> {
         evaluate(&m).into_iter().map(|f| f.check).collect()
+    }
+
+    #[test]
+    fn snapshot_age_says_day_only_for_one() {
+        for (secs, text) in [
+            (86_400, "oldest is 1 day old"),
+            (2 * 86_400, "oldest is 2 days old"),
+        ] {
+            let m = Metrics {
+                snapshots: MAX_SNAPSHOTS + 1,
+                oldest_snapshot_age_secs: secs,
+                ..healthy()
+            };
+            let evidence = evaluate(&m)
+                .into_iter()
+                .find(|f| f.check == "snapshot_growth")
+                .unwrap()
+                .evidence;
+            assert!(evidence.ends_with(text), "{evidence}");
+        }
     }
 
     #[test]
