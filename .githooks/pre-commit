@@ -48,7 +48,7 @@ else
   run "test duckdb lib" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service
   run "test query snapshot" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests
   run "test server" cargo test --no-default-features --features duckdb-engine,dashboard --lib server
-  run "test duckdb it" cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server
+  run "test duckdb it" cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server --test connect
 fi
 
 if [ "$fail" -ne 0 ]; then

@@ -234,12 +234,19 @@ impl Doc {
             Doc::Toml(doc) => {
                 let (parents, leaf) = key.rsplit_once('.').expect("dotted codex key");
                 let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+                let mut inline = false;
                 for part in parents.split('.') {
+                    // toml_edit drops a Table nested in an inline table when rendering.
                     let entry = table.entry(part).or_insert_with(|| {
-                        let mut t = toml_edit::Table::new();
-                        t.set_implicit(true);
-                        toml_edit::Item::Table(t)
+                        if inline {
+                            toml_edit::Item::Value(toml_edit::InlineTable::new().into())
+                        } else {
+                            let mut t = toml_edit::Table::new();
+                            t.set_implicit(true);
+                            toml_edit::Item::Table(t)
+                        }
                     });
+                    inline = entry.is_inline_table();
                     table = entry
                         .as_table_like_mut()
                         .ok_or_else(|| format!("`{part}` in {key} is not a table"))?;
@@ -304,6 +311,7 @@ pub(super) struct Plan {
     pub before: String,
     pub after: String,
     pub lines: Vec<String>,
+    pub kept: Vec<String>,
 }
 
 /// Merges the desired settings into `before`, asking about each conflicting value.
@@ -347,11 +355,14 @@ fn plan(o: &Options, detail: bool, path: &Path, before: &str, ask: &mut dyn Ask)
     if foreign.is_some() && !keep.iter().any(|k| k == "otel.trace_exporter") {
         drop_exporter(&mut doc);
     }
+    let is_kept = |k: &str| {
+        keep.iter().any(|kk| kk == k)
+            || (k.starts_with("otel.trace_exporter.")
+                && keep.iter().any(|kk| kk == "otel.trace_exporter"))
+    };
     let mut lines = Vec::new();
     for (k, v) in &want {
-        let kept = keep.iter().any(|kk| kk == k)
-            || (k.starts_with("otel.trace_exporter.")
-                && keep.iter().any(|kk| kk == "otel.trace_exporter"));
+        let kept = is_kept(k);
         let old = doc.get(k);
         if kept {
             lines.push(format!(
@@ -371,11 +382,23 @@ fn plan(o: &Options, detail: bool, path: &Path, before: &str, ask: &mut dyn Ask)
     } else {
         before.to_string()
     };
+    let written = Doc::load(o.agent, &after, path)?;
+    if let Some((k, _)) = want
+        .iter()
+        .find(|(k, v)| !is_kept(k) && written.get(k).as_ref() != Some(v))
+    {
+        return Err(format!(
+            "could not merge {k} into {}; nothing was written. Edit the file by hand or move it aside and re-run",
+            path.display()
+        )
+        .into());
+    }
     Ok(Plan {
         path: path.to_path_buf(),
         before: before.to_string(),
         after,
         lines,
+        kept: keep,
     })
 }
 
@@ -394,16 +417,32 @@ fn write(plan: &Plan, existed: bool) -> Result<Option<PathBuf>> {
     } else {
         None
     };
-    let mut tmp = plan.path.as_os_str().to_owned();
+    let target = if existed {
+        std::fs::canonicalize(&plan.path)?
+    } else {
+        plan.path.clone()
+    };
+    let mut tmp = target.as_os_str().to_owned();
     tmp.push(".spurdb-tmp");
     let tmp = PathBuf::from(tmp);
+    let file = std::fs::File::create(&tmp)?;
+    if existed {
+        file.set_permissions(std::fs::metadata(&target)?.permissions())?;
+    }
+    drop(file);
     std::fs::write(&tmp, &plan.after)?;
-    std::fs::rename(&tmp, &plan.path)?;
+    std::fs::rename(&tmp, &target)?;
     Ok(backup)
 }
 
-/// Settings layers that override the user file; connect cannot change them, only report them.
-fn overrides(o: &Options, detail: bool, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+/// Settings layers that override the user file, as (key, warning); connect only reports them.
+fn overrides(
+    o: &Options,
+    detail: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    project_dir: &Path,
+    user_file: &Path,
+) -> Vec<(String, String)> {
     if o.agent != Agent::ClaudeCode {
         return Vec::new();
     }
@@ -411,8 +450,9 @@ fn overrides(o: &Options, detail: bool, env: &dyn Fn(&str) -> Option<String>) ->
     let mut out = Vec::new();
     for (k, v) in &want {
         if let Some(actual) = env(k).filter(|a| Val::Str(a.clone()) != *v) {
-            out.push(format!(
-                "environment variable {k}={actual:?} overrides the file in this shell"
+            out.push((
+                k.clone(),
+                format!("environment variable {k}={actual:?} overrides the file in this shell"),
             ));
         }
     }
@@ -420,21 +460,49 @@ fn overrides(o: &Options, detail: bool, env: &dyn Fn(&str) -> Option<String>) ->
         "/Library/Application Support/ClaudeCode/managed-settings.json",
         "/etc/claude-code/managed-settings.json",
     ];
-    let project = [".claude/settings.json", ".claude/settings.local.json"];
-    for file in managed.iter().chain(project.iter()) {
-        let Ok(text) = std::fs::read_to_string(file) else {
+    let project =
+        [".claude/settings.json", ".claude/settings.local.json"].map(|f| project_dir.join(f));
+    let user_file = std::fs::canonicalize(user_file).ok();
+    for file in managed.iter().map(PathBuf::from).chain(project) {
+        if user_file.is_some() && std::fs::canonicalize(&file).ok() == user_file {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        let Ok(doc) = Doc::load(Agent::ClaudeCode, &text, Path::new(file)) else {
+        let Ok(doc) = Doc::load(Agent::ClaudeCode, &text, &file) else {
             continue;
         };
         for (k, v) in &want {
             if let Some(actual) = doc.get(k).filter(|a| a != v) {
-                out.push(format!("{file} sets {k}={actual} and takes precedence"));
+                out.push((
+                    k.clone(),
+                    format!("{} sets {k}={actual} and takes precedence", file.display()),
+                ));
             }
         }
     }
     out
+}
+
+/// The detail choice already in the file, when its keys agree.
+fn stored_detail(agent: Agent, text: &str, path: &Path) -> Option<bool> {
+    let doc = Doc::load(agent, text, path).ok()?;
+    match agent {
+        Agent::ClaudeCode => {
+            let prompts = doc.get("OTEL_LOG_USER_PROMPTS")?;
+            (doc.get("OTEL_LOG_TOOL_DETAILS")? == prompts).then_some(())?;
+            match prompts {
+                Val::Str(s) if s == "1" => Some(true),
+                Val::Str(s) if s == "0" => Some(false),
+                _ => None,
+            }
+        }
+        Agent::Codex => match doc.get("otel.log_user_prompt")? {
+            Val::Bool(b) => Some(b),
+            Val::Str(_) => None,
+        },
+    }
 }
 
 pub(super) async fn run(o: Options) -> Result<()> {
@@ -459,10 +527,16 @@ pub(super) async fn run_with(
         None if ask.interactive() => ask.yes(
             "Store full prompts and tool details (inputs, commands, file paths)? They are redacted otherwise.",
         )?,
-        None => {
-            println!("--detail not given and no terminal to ask: prompts and tool details stay redacted");
-            false
-        }
+        None => match stored_detail(o.agent, &before, &path) {
+            Some(d) => {
+                println!("--detail not given: keeping the stored choice ({})", if d { "yes" } else { "no" });
+                d
+            }
+            None => {
+                println!("--detail not given and no terminal to ask: prompts and tool details stay redacted");
+                false
+            }
+        },
     };
     let plan = plan(&o, detail, &path, &before, ask)?;
     let changed = plan.after != plan.before;
@@ -487,7 +561,8 @@ pub(super) async fn run_with(
             None => println!("wrote {}", path.display()),
         }
     }
-    for warning in overrides(&o, detail, env) {
+    let overridden = overrides(&o, detail, env, &std::env::current_dir()?, &path);
+    for (_, warning) in &overridden {
         println!("warning: {warning}");
     }
     match o.agent {
@@ -502,10 +577,35 @@ pub(super) async fn run_with(
     }
     let trace_id = check(&o.endpoint, &o.query, o.wait).await?;
     println!(
-        "SpurDB is reachable and queryable: test span {trace_id} (service spurdb-connect) was written and read back. \
-         Your agent's own spans appear after its next session."
+        "SpurDB is reachable and queryable: test span {trace_id} (service spurdb-connect) was written and read back."
     );
+    let at_risk = export_at_risk(&plan.kept, &overridden);
+    if at_risk.is_empty() {
+        println!("Your agent's own spans appear after its next session.");
+    } else {
+        println!(
+            "But {} kept or overridden, so the agent may export elsewhere or not at all.",
+            at_risk.join(", ") + if at_risk.len() == 1 { " is" } else { " are" }
+        );
+    }
     Ok(())
+}
+
+/// Kept or overridden keys, other than the detail opt-ins, that can stop the agent exporting here.
+fn export_at_risk(kept: &[String], overridden: &[(String, String)]) -> Vec<String> {
+    let detail = [
+        "OTEL_LOG_USER_PROMPTS",
+        "OTEL_LOG_TOOL_DETAILS",
+        "otel.log_user_prompt",
+    ];
+    let mut keys: Vec<String> = kept
+        .iter()
+        .chain(overridden.iter().map(|(k, _)| k))
+        .filter(|k| !detail.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    keys.dedup();
+    keys
 }
 
 fn random_trace_id() -> String {
@@ -857,8 +957,52 @@ mod tests {
         );
     }
 
+    fn assert_codex_configured(after: &str, detail: bool) {
+        let doc = Doc::load(Agent::Codex, after, Path::new("cfg")).unwrap();
+        for (k, v) in desired(Agent::Codex, "http://127.0.0.1:4318", detail) {
+            assert_eq!(doc.get(&k), Some(v), "{k} in:\n{after}");
+        }
+    }
+
+    #[test]
+    fn codex_inline_otel_tables_get_the_exporter() {
+        for before in [
+            "otel = { environment = \"dev\" }\n",
+            "[otel]\ntrace_exporter = {}\n",
+        ] {
+            let p = merge(
+                Agent::Codex,
+                &["--detail", "no"],
+                before,
+                &mut Script::new(false, &[]),
+            )
+            .unwrap();
+            assert_codex_configured(&p.after, false);
+        }
+        let grpc = "otel = { trace_exporter = { otlp-grpc = { endpoint = \"http://c:4317\" } } }\n";
+        let p = merge(
+            Agent::Codex,
+            &["--detail", "no", "--force"],
+            grpc,
+            &mut Script::new(false, &[]),
+        )
+        .unwrap();
+        assert_codex_configured(&p.after, false);
+        assert!(!p.after.contains("otlp-grpc"), "{}", p.after);
+    }
+
     #[test]
     fn codex_another_exporter_kind_is_one_conflict() {
+        let both = "[otel.trace_exporter.otlp-grpc]\nendpoint = \"http://collector:4317\"\n\
+                    [otel.trace_exporter.otlp-http]\nendpoint = \"http://old:4318/v1/traces\"\n";
+        let err = merge(Agent::Codex, &[], both, &mut Script::new(false, &[]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err.matches(" -> ").count(), 1, "{err}");
+        let mut ask = Script::new(true, &[true]);
+        merge(Agent::Codex, &[], both, &mut ask).unwrap();
+        assert_eq!(ask.asked.len(), 1, "{:?}", ask.asked);
+
         let before = "[otel.trace_exporter.otlp-grpc]\nendpoint = \"http://collector:4317\"\n";
         let err = merge(Agent::Codex, &[], before, &mut Script::new(false, &[]))
             .unwrap_err()
@@ -1025,6 +1169,107 @@ mod tests {
             "an unchanged re-run writes no backup"
         );
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_keeps_the_file_mode_and_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let plain = dir.join("plain.json");
+        let real = dir.join("dotfiles/settings.json");
+        let link = dir.join(".claude/settings.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        for file in [&plain, &real] {
+            std::fs::write(file, "{}").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for (path, target) in [(&plain, &plain), (&link, &real)] {
+            let plan = Plan {
+                path: path.clone(),
+                before: "{}".into(),
+                after: "{\"a\": 1}\n".into(),
+                lines: Vec::new(),
+                kept: Vec::new(),
+            };
+            let backup = write(&plan, true).unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), "{}");
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "{\"a\": 1}\n");
+            let mode = std::fs::metadata(target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rerun_without_detail_keeps_the_stored_choice() {
+        for (agent, file) in [
+            (Agent::ClaudeCode, ".claude/settings.json"),
+            (Agent::Codex, ".codex/config.toml"),
+        ] {
+            let home = scratch(&format!("detail-{agent:?}"));
+            let h = home.to_string_lossy().to_string();
+            let env = move |k: &str| (k == "HOME").then(|| h.clone());
+            let mut ask = Script::new(false, &[]);
+            run_with(
+                opts(agent, &["--detail", "yes", "--no-check"]),
+                &env,
+                &mut ask,
+            )
+            .await
+            .unwrap();
+            let first = std::fs::read_to_string(home.join(file)).unwrap();
+            run_with(opts(agent, &["--no-check"]), &env, &mut ask)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), first);
+            std::fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    #[test]
+    fn overrides_name_other_layers_but_not_the_user_file_itself() {
+        let o = opts(Agent::ClaudeCode, &[]);
+        let project = scratch("project");
+        let user = scratch("user").join(".claude/settings.json");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(
+            project.join(".claude/settings.json"),
+            r#"{"env": {"OTEL_TRACES_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&user, r#"{"env": {"OTEL_LOG_USER_PROMPTS": "1"}}"#).unwrap();
+        let env = |k: &str| {
+            (k == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").then(|| "http://elsewhere/v1/traces".into())
+        };
+        let found = overrides(&o, false, &env, &project, &user);
+        let keys: Vec<_> = found.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_TRACES_EXPORTER"],
+            "{found:?}"
+        );
+        let home = user.parent().unwrap().parent().unwrap();
+        assert!(
+            overrides(&o, false, &|_| None, home, &user).is_empty(),
+            "run from $HOME, the project file is the user file"
+        );
+        assert!(export_at_risk(&[], &found).contains(&"OTEL_TRACES_EXPORTER".to_string()));
+        let detail_only = [("OTEL_LOG_USER_PROMPTS".to_string(), String::new())];
+        assert!(export_at_risk(&["otel.log_user_prompt".into()], &detail_only).is_empty());
+        assert_eq!(
+            export_at_risk(&["otel.trace_exporter".into()], &[]),
+            ["otel.trace_exporter"]
+        );
+        std::fs::remove_dir_all(&project).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
