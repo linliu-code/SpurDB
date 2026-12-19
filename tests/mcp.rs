@@ -329,6 +329,14 @@ async fn query_caps_rows_bytes_and_cells() {
         .await;
     assert_eq!((rows.len(), truncated), (3, true));
 
+    // The agent's max_rows only narrows: --max-rows 2 wins over a request for 5.
+    let query = format!("http://{}", server.query);
+    let mut narrow = Mcp::spawn(&["--query", &query, "--max-rows", "2"]).await;
+    let (rows, truncated) = narrow
+        .rows("SELECT trace_id FROM traces", json!({"max_rows": 5}))
+        .await;
+    assert_eq!((rows.len(), truncated), (2, true));
+
     // About 200 KB for 100 rows (47 columns): the 32 KiB budget stops it first.
     let (rows, truncated) = mcp.rows("SELECT * FROM traces", json!({})).await;
     assert!(truncated);

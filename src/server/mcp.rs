@@ -55,7 +55,7 @@ struct Spur {
 struct QueryArgs {
     /// One SELECT (or EXPLAIN SELECT) over the `traces` table, in DuckDB SQL.
     sql: String,
-    /// Most rows to return; the server's --max-rows when omitted.
+    /// Most rows to return, at most the server's --max-rows (its default).
     max_rows: Option<usize>,
 }
 
@@ -83,8 +83,7 @@ impl Spur {
         &self,
         Parameters(QueryArgs { sql, max_rows }): Parameters<QueryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        // A row is at least 2 bytes of JSON, so more rows than bytes can never be returned.
-        let max_rows = max_rows.unwrap_or(self.max_rows).clamp(1, self.max_bytes);
+        let max_rows = max_rows.unwrap_or(self.max_rows).clamp(1, self.max_rows);
         Ok(self.rows(&sql, max_rows).await)
     }
 
