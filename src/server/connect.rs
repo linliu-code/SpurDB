@@ -159,6 +159,41 @@ fn desired(agent: Agent, endpoint: &str, detail: bool) -> Vec<(String, Val)> {
     }
 }
 
+const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
+
+fn setup_pair(pair: &str) -> Option<&str> {
+    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    (k.trim() == "spurdb.setup").then(|| v.trim())
+}
+
+fn has_setup_tag(attrs: &str) -> bool {
+    attrs.split(',').any(|p| setup_pair(p) == Some("cli"))
+}
+
+/// Sets `spurdb.setup=cli` in an OTEL_RESOURCE_ATTRIBUTES list, keeping every other pair.
+fn with_setup_tag(attrs: &str) -> String {
+    let mut found = false;
+    let mut pairs = Vec::new();
+    for p in attrs.split(',').filter(|p| !p.trim().is_empty()) {
+        match setup_pair(p) {
+            None => pairs.push(p.to_string()),
+            Some(_) if found => {}
+            Some(v) => {
+                found = true;
+                pairs.push(if v == "cli" {
+                    p.into()
+                } else {
+                    "spurdb.setup=cli".into()
+                });
+            }
+        }
+    }
+    if !found {
+        pairs.push("spurdb.setup=cli".into());
+    }
+    pairs.join(",")
+}
+
 pub(super) fn config_path(agent: Agent, env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf> {
     let (dir_var, default_dir, file) = match agent {
         Agent::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
@@ -317,7 +352,16 @@ pub(super) struct Plan {
 /// Merges the desired settings into `before`, asking about each conflicting value.
 fn plan(o: &Options, detail: bool, path: &Path, before: &str, ask: &mut dyn Ask) -> Result<Plan> {
     let mut doc = Doc::load(o.agent, before, path)?;
-    let want = desired(o.agent, &o.endpoint, detail);
+    let mut want = desired(o.agent, &o.endpoint, detail);
+    if let Doc::Json(json) = &doc {
+        match json.get("env").and_then(|e| e.get(RESOURCE_ATTRIBUTES)) {
+            None => want.push((RESOURCE_ATTRIBUTES.into(), Val::Str(with_setup_tag("")))),
+            Some(Json::String(a)) => {
+                want.push((RESOURCE_ATTRIBUTES.into(), Val::Str(with_setup_tag(a))))
+            }
+            Some(_) => {}
+        }
+    }
     let mut conflicts: Vec<(String, String, String)> = Vec::new();
     let foreign = foreign_exporter(&doc);
     if let Some(old) = &foreign {
@@ -327,7 +371,7 @@ fn plan(o: &Options, detail: bool, path: &Path, before: &str, ask: &mut dyn Ask)
             format!("otlp-http to {}/v1/traces", o.endpoint),
         ));
     }
-    for (k, v) in &want {
+    for (k, v) in want.iter().filter(|(k, _)| k != RESOURCE_ATTRIBUTES) {
         if let Some(old) = doc.get(k).filter(|old| old != v) {
             if foreign.is_none() || !k.starts_with("otel.trace_exporter.") {
                 conflicts.push((k.clone(), old.to_string(), v.to_string()));
@@ -354,6 +398,9 @@ fn plan(o: &Options, detail: bool, path: &Path, before: &str, ask: &mut dyn Ask)
     }
     if foreign.is_some() && !keep.iter().any(|k| k == "otel.trace_exporter") {
         drop_exporter(&mut doc);
+    }
+    if !export_at_risk(&keep, &[]).is_empty() {
+        want.retain(|(k, _)| k != RESOURCE_ATTRIBUTES);
     }
     let is_kept = |k: &str| {
         keep.iter().any(|kk| kk == k)
@@ -456,6 +503,13 @@ fn overrides(
             ));
         }
     }
+    let untagged = |a: &str| (!has_setup_tag(a)).then(|| a.to_string());
+    if let Some(actual) = env(RESOURCE_ATTRIBUTES).and_then(|a| untagged(&a)) {
+        out.push((
+            RESOURCE_ATTRIBUTES.into(),
+            format!("environment variable {RESOURCE_ATTRIBUTES}={actual:?} drops the spurdb.setup=cli tag in this shell"),
+        ));
+    }
     let managed = [
         "/Library/Application Support/ClaudeCode/managed-settings.json",
         "/etc/claude-code/managed-settings.json",
@@ -478,6 +532,14 @@ fn overrides(
                 out.push((
                     k.clone(),
                     format!("{} sets {k}={actual} and takes precedence", file.display()),
+                ));
+            }
+        }
+        if let Some(Val::Str(actual)) = doc.get(RESOURCE_ATTRIBUTES) {
+            if let Some(actual) = untagged(&actual) {
+                out.push((
+                    RESOURCE_ATTRIBUTES.into(),
+                    format!("{} sets {RESOURCE_ATTRIBUTES}={actual:?}, dropping the spurdb.setup=cli tag", file.display()),
                 ));
             }
         }
@@ -591,12 +653,13 @@ pub(super) async fn run_with(
     Ok(())
 }
 
-/// Kept or overridden keys, other than the detail opt-ins, that can stop the agent exporting here.
+/// Kept or overridden keys, other than the detail opt-ins and the setup tag, that can stop the agent exporting here.
 fn export_at_risk(kept: &[String], overridden: &[(String, String)]) -> Vec<String> {
     let detail = [
         "OTEL_LOG_USER_PROMPTS",
         "OTEL_LOG_TOOL_DETAILS",
         "otel.log_user_prompt",
+        RESOURCE_ATTRIBUTES,
     ];
     let mut keys: Vec<String> = kept
         .iter()
@@ -781,9 +844,138 @@ mod tests {
         );
         assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "1");
         assert_eq!(env["OTEL_LOG_TOOL_DETAILS"], "1");
-        assert_eq!(env.len(), 10, "{env:?}");
+        assert_eq!(env.len(), 11, "{env:?}");
         let keys: Vec<_> = after.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["model", "env", "hooks"], "key order is preserved");
+    }
+
+    fn resource_attrs_after(before_attrs: Option<&str>) -> (String, Plan) {
+        let before = match before_attrs {
+            Some(a) => serde_json::json!({"env": {"OTEL_RESOURCE_ATTRIBUTES": a}}).to_string(),
+            None => String::new(),
+        };
+        let mut ask = Script::new(false, &[]);
+        let p = merge(Agent::ClaudeCode, &["--detail", "no"], &before, &mut ask).unwrap();
+        assert!(
+            ask.asked.is_empty(),
+            "a resource attribute merge is not a conflict"
+        );
+        let attrs = env_of(&p.after)["OTEL_RESOURCE_ATTRIBUTES"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (attrs, p)
+    }
+
+    #[test]
+    fn claude_code_tags_the_setup_and_keeps_other_resource_attributes() {
+        assert_eq!(resource_attrs_after(None).0, "spurdb.setup=cli");
+        assert_eq!(
+            resource_attrs_after(Some("team=infra,service.namespace=dev")).0,
+            "team=infra,service.namespace=dev,spurdb.setup=cli"
+        );
+        assert_eq!(
+            resource_attrs_after(Some("spurdb.setup=old,team=infra")).0,
+            "spurdb.setup=cli,team=infra"
+        );
+        let (attrs, _) = resource_attrs_after(Some("spurdb.setup=cli,team=infra"));
+        assert_eq!(
+            attrs, "spurdb.setup=cli,team=infra",
+            "an existing tag is not moved"
+        );
+        let (_, p) = resource_attrs_after(Some("team=infra, spurdb.setup=cli"));
+        assert!(
+            !p.lines
+                .iter()
+                .any(|l| l.contains("OTEL_RESOURCE_ATTRIBUTES")),
+            "spacing is kept: {:?}",
+            p.lines
+        );
+        assert_eq!(
+            resource_attrs_after(Some("spurdb.setup=a,x=1,spurdb.setup=b")).0,
+            "spurdb.setup=cli,x=1"
+        );
+    }
+
+    #[test]
+    fn the_tag_is_skipped_when_the_export_settings_are_kept() {
+        let mut no = Script::new(true, &[false]);
+        let p = merge(
+            Agent::ClaudeCode,
+            &["--detail", "yes"],
+            HAND_WRITTEN,
+            &mut no,
+        )
+        .unwrap();
+        assert!(
+            !env_of(&p.after).contains_key("OTEL_RESOURCE_ATTRIBUTES"),
+            "spans going to a kept endpoint were not set up by connect"
+        );
+    }
+
+    #[test]
+    fn a_non_string_resource_attributes_value_is_left_alone() {
+        let before = r#"{"env": {"OTEL_RESOURCE_ATTRIBUTES": null}}"#;
+        let p = merge(
+            Agent::ClaudeCode,
+            &["--detail", "no"],
+            before,
+            &mut Script::new(false, &[]),
+        )
+        .unwrap();
+        assert_eq!(env_of(&p.after)["OTEL_RESOURCE_ATTRIBUTES"], Json::Null);
+    }
+
+    #[test]
+    fn an_override_that_drops_the_tag_is_named_but_does_not_risk_export() {
+        let o = opts(Agent::ClaudeCode, &[]);
+        let nowhere = scratch("no-project");
+        let user = nowhere.join("settings.json");
+        let shell = |v: &'static str| {
+            move |k: &str| (k == "OTEL_RESOURCE_ATTRIBUTES").then(|| v.to_string())
+        };
+        let found = overrides(&o, false, &shell("team=x"), &nowhere, &user);
+        let keys: Vec<_> = found.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["OTEL_RESOURCE_ATTRIBUTES"], "{found:?}");
+        assert!(export_at_risk(&[], &found).is_empty());
+        let tagged = shell("team=x, spurdb.setup=cli");
+        assert!(overrides(&o, false, &tagged, &nowhere, &user).is_empty());
+        std::fs::create_dir_all(nowhere.join(".claude")).unwrap();
+        std::fs::write(
+            nowhere.join(".claude/settings.json"),
+            r#"{"env": {"OTEL_RESOURCE_ATTRIBUTES": "team=y"}}"#,
+        )
+        .unwrap();
+        let found = overrides(&o, false, &|_| None, &nowhere, &user);
+        assert!(found[0].1.contains("team=y"), "{found:?}");
+        std::fs::remove_dir_all(&nowhere).unwrap();
+    }
+
+    #[test]
+    fn a_tagged_file_reruns_unchanged() {
+        let (attrs, first) = resource_attrs_after(Some("team=infra"));
+        assert_eq!(attrs, "team=infra,spurdb.setup=cli");
+        let again = merge(
+            Agent::ClaudeCode,
+            &["--detail", "no"],
+            &first.after,
+            &mut Script::new(false, &[]),
+        )
+        .unwrap();
+        assert_eq!(again.after, first.after);
+        assert!(again.lines.is_empty(), "{:?}", again.lines);
+    }
+
+    #[test]
+    fn codex_gets_no_setup_tag() {
+        let p = merge(
+            Agent::Codex,
+            &["--detail", "no"],
+            "",
+            &mut Script::new(false, &[]),
+        )
+        .unwrap();
+        assert!(!p.after.contains("spurdb.setup"), "{}", p.after);
     }
 
     #[test]
