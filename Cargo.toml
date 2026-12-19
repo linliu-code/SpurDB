@@ -38,7 +38,7 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 # Internal; consumers only see the Flight SQL interface.
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
-dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
+dashboard = ["read", "dep:toml", "dep:toml_edit", "dep:rust-embed", "dep:mime_guess"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
 test-util = []
@@ -114,6 +114,7 @@ tonic = { version = "0.14", optional = true, features = ["gzip"] }
 prost-types = { version = "0.14", optional = true, default-features = false }
 sqlparser = { version = "0.63", features = ["visitor"], optional = true }
 toml = { version = "0.8", optional = true }
+toml_edit = { version = "0.22", optional = true }
 rust-embed = { version = "8.12", optional = true }
 mime_guess = { version = "2.0.5", optional = true }
 

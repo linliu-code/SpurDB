@@ -1,8 +1,9 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `spurdb` command line: `start-server`, `load-sample-traces` and help.
+//! The `spurdb` command line: `start-server`, `load-sample-traces`, `connect` and help.
 
+mod connect;
 mod query_service;
 mod writer;
 
@@ -24,10 +25,11 @@ enum Command {
         url: String,
         seed: String,
     },
+    Connect(connect::Options),
     Help,
 }
 
-const HELP: &str = "\
+const HELP_TEMPLATE: &str = "\
 Usage: spurdb <command>
 
 Commands:
@@ -40,8 +42,13 @@ Commands:
   load-sample-traces [--num-traces 100] [--url http://127.0.0.1:4318] [--seed 1]
       Sends synthetic agent traces (100 by default, about 1,000 spans; at most 10000) as standard OTLP
       to a running server.
+{CONNECT}
   help
       Prints this help.";
+
+fn help() -> String {
+    HELP_TEMPLATE.replace("{CONNECT}", connect::HELP)
+}
 
 fn is_help(arg: &str) -> bool {
     matches!(arg, "help" | "--help" | "-h")
@@ -53,6 +60,8 @@ fn command(args: &[String]) -> Result<Command> {
         [arg] if is_help(arg) => Ok(Command::Help),
         [cmd, rest @ ..] if cmd == "start-server" => start_server(rest),
         [cmd, rest @ ..] if cmd == "load-sample-traces" => load_sample_traces(rest),
+        [cmd, arg] if cmd == "connect" && is_help(arg) => Ok(Command::Help),
+        [cmd, rest @ ..] if cmd == "connect" => Ok(Command::Connect(connect::parse(rest)?)),
         [cmd, ..] => Err(format!("unknown command {cmd}; use spurdb --help").into()),
     }
 }
@@ -173,7 +182,19 @@ pub fn main() -> std::process::ExitCode {
 fn real_main() -> Result<()> {
     let command = command(&std::env::args().skip(1).collect::<Vec<_>>())?;
     if command == Command::Help {
-        println!("{HELP}");
+        println!("{}", help());
+        return Ok(());
+    }
+    if let Command::Connect(options) = command {
+        let done = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(connect::run(options));
+        // A user-facing message, not a debug-formatted error.
+        if let Err(e) = done {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
     // A client of a running writer: no server configuration or resource checks.
@@ -222,7 +243,9 @@ fn real_main() -> Result<()> {
                 write,
                 read,
             } => run(&storage_path, write, read).await,
-            Command::LoadSampleTraces { .. } | Command::Help => unreachable!(),
+            Command::LoadSampleTraces { .. } | Command::Connect(_) | Command::Help => {
+                unreachable!()
+            }
         }
     })
 }

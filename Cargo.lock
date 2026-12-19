@@ -5714,6 +5714,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "toml",
+ "toml_edit",
  "tonic",
  "tower",
  "tower-http 0.7.0",
