@@ -56,7 +56,41 @@ impl ReadClient {
                 .execute(sql.to_string(), None)
                 .await
                 .map_err(from_flight)?;
-            fetch(&mut c, info).await
+            fetch(&mut c, info, None).await
+        }))
+        .await
+    }
+
+    /// The planned schema: a `LIMIT 0` result streams no batch to carry it.
+    #[cfg(feature = "mcp")]
+    pub async fn schema(&self, sql: &str) -> Result<arrow::datatypes::SchemaRef, UiError> {
+        self.bounded(retry_busy(|| async {
+            let mut c = FlightSqlServiceClient::new(self.channel.clone());
+            let info = c
+                .execute(sql.to_string(), None)
+                .await
+                .map_err(from_flight)?;
+            info.try_decode_schema()
+                .map(std::sync::Arc::new)
+                .map_err(|e| UiError::Internal(e.to_string()))
+        }))
+        .await
+    }
+
+    /// Stops reading once more than `max_rows` rows arrived, so a caller can tell it was cut.
+    #[cfg(feature = "mcp")]
+    pub async fn query_capped(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<Vec<RecordBatch>, UiError> {
+        self.bounded(retry_busy(|| async {
+            let mut c = FlightSqlServiceClient::new(self.channel.clone());
+            let info = c
+                .execute(sql.to_string(), None)
+                .await
+                .map_err(from_flight)?;
+            fetch(&mut c, info, Some(max_rows.saturating_add(1))).await
         }))
         .await
     }
@@ -65,14 +99,22 @@ impl ReadClient {
 async fn fetch(
     c: &mut FlightSqlServiceClient<Channel>,
     info: FlightInfo,
+    max_rows: Option<usize>,
 ) -> Result<Vec<RecordBatch>, UiError> {
     let mut out = Vec::new();
+    let mut rows = 0;
     for ep in info.endpoint {
         let ticket = ep
             .ticket
             .ok_or_else(|| UiError::Internal("endpoint without a ticket".into()))?;
-        let stream = c.do_get(ticket).await.map_err(from_flight)?;
-        out.extend(stream.try_collect::<Vec<_>>().await.map_err(from_flight)?);
+        let mut stream = c.do_get(ticket).await.map_err(from_flight)?;
+        while let Some(batch) = stream.try_next().await.map_err(from_flight)? {
+            rows += batch.num_rows();
+            out.push(batch);
+            if max_rows.is_some_and(|max| rows >= max) {
+                return Ok(out);
+            }
+        }
     }
     Ok(out)
 }

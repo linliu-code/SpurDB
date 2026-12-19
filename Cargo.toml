@@ -18,7 +18,7 @@ categories = ["database-implementations", "development-tools::debugging"]
 [features]
 # What `cargo install spurdb` builds: the server with DuckDB compiled in, the trace
 # explorer and the OTLP/gRPC listener.
-default = ["duckdb-bundled", "dashboard", "grpc"]
+default = ["duckdb-bundled", "dashboard", "grpc", "mcp"]
 # In-process sampling profiler, opt-in. Off by default so the shipped binary
 # carries no profiler.
 profile = ["dep:pprof"]
@@ -39,6 +39,8 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
+# `spurdb mcp`: a read-only stdio MCP server over the query service.
+mcp = ["dashboard", "dep:rmcp"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
 test-util = []
@@ -116,6 +118,7 @@ sqlparser = { version = "0.63", features = ["visitor"], optional = true }
 toml = { version = "0.8", optional = true }
 rust-embed = { version = "8.12", optional = true }
 mime_guess = { version = "2.0.5", optional = true }
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "macros"], optional = true }
 
 [dev-dependencies]
 spurdb = { path = ".", default-features = false, features = ["test-util"] }

@@ -1,8 +1,10 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `spurdb` command line: `start-server`, `load-sample-traces` and help.
+//! The `spurdb` command line: `start-server`, `load-sample-traces`, `mcp` and help.
 
+#[cfg(feature = "mcp")]
+mod mcp;
 mod query_service;
 mod writer;
 
@@ -24,6 +26,8 @@ enum Command {
         url: String,
         seed: String,
     },
+    #[cfg(feature = "mcp")]
+    Mcp(mcp::Options),
     Help,
 }
 
@@ -40,6 +44,9 @@ Commands:
   load-sample-traces [--num-traces 100] [--url http://127.0.0.1:4318] [--seed 1]
       Sends synthetic agent traces (100 by default, about 1,000 spans; at most 10000) as standard OTLP
       to a running server.
+  mcp [--query http://127.0.0.1:8815] [--max-rows 50] [--max-bytes 32768] [--timeout 30]
+      Serves a read-only MCP server on stdio for agents, over a running query service:
+      claude mcp add spurdb -- spurdb mcp
   help
       Prints this help.";
 
@@ -53,6 +60,8 @@ fn command(args: &[String]) -> Result<Command> {
         [arg] if is_help(arg) => Ok(Command::Help),
         [cmd, rest @ ..] if cmd == "start-server" => start_server(rest),
         [cmd, rest @ ..] if cmd == "load-sample-traces" => load_sample_traces(rest),
+        #[cfg(feature = "mcp")]
+        [cmd, rest @ ..] if cmd == "mcp" => mcp_command(rest),
         [cmd, ..] => Err(format!("unknown command {cmd}; use spurdb --help").into()),
     }
 }
@@ -157,6 +166,65 @@ fn load_sample_traces(flags: &[String]) -> Result<Command> {
     })
 }
 
+/// `mcp [--query URL] [--max-rows N] [--max-bytes N] [--timeout SECS]`, in any order.
+#[cfg(feature = "mcp")]
+fn mcp_command(flags: &[String]) -> Result<Command> {
+    if let [arg] = flags {
+        if is_help(arg) {
+            return Ok(Command::Help);
+        }
+    }
+    let (mut query, mut max_rows, mut max_bytes, mut timeout) = (None, None, None, None);
+    let mut rest = flags.iter();
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let slot = match flag {
+            "--query" => &mut query,
+            "--max-rows" => &mut max_rows,
+            "--max-bytes" => &mut max_bytes,
+            "--timeout" => &mut timeout,
+            _ => return Err(format!("unknown mcp flag {arg}; use spurdb --help").into()),
+        };
+        if slot.is_some() {
+            return Err(format!("{flag} given twice").into());
+        }
+        *slot = Some(match inline {
+            Some(value) => value,
+            None => rest
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value"))?
+                .clone(),
+        });
+    }
+    fn number(flag: &str, v: Option<String>, default: u64, max: u64) -> Result<u64> {
+        v.map_or(Ok(default), |v| {
+            v.parse::<u64>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| format!("{flag} must be a number from 1 to {max}").into())
+        })
+    }
+    Ok(Command::Mcp(mcp::Options {
+        query: query.unwrap_or_else(|| mcp::DEFAULT_QUERY.to_string()),
+        max_rows: number("--max-rows", max_rows, mcp::DEFAULT_MAX_ROWS as u64, 10_000)? as usize,
+        max_bytes: number(
+            "--max-bytes",
+            max_bytes,
+            mcp::DEFAULT_MAX_BYTES as u64,
+            16 << 20,
+        )? as usize,
+        timeout: std::time::Duration::from_secs(number(
+            "--timeout",
+            timeout,
+            mcp::DEFAULT_TIMEOUT_SECS,
+            3600,
+        )?),
+    }))
+}
+
 pub fn main() -> std::process::ExitCode {
     match real_main() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -200,6 +268,14 @@ fn real_main() -> Result<()> {
         }
         return Ok(());
     }
+    // stdout is the protocol stream, so no tracing subscriber: it writes to stdout.
+    #[cfg(feature = "mcp")]
+    if let Command::Mcp(opts) = command {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(mcp::serve(opts));
+    }
     crate::common::config::ensure_aws_region();
     let workers = if matches!(command, Command::StartServer { write: true, .. }) {
         crate::common::compute_resources::check_env()?;
@@ -222,7 +298,7 @@ fn real_main() -> Result<()> {
                 write,
                 read,
             } => run(&storage_path, write, read).await,
-            Command::LoadSampleTraces { .. } | Command::Help => unreachable!(),
+            _ => unreachable!(),
         }
     })
 }
@@ -481,6 +557,50 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_takes_optional_bounded_flags_and_is_in_help() {
+        let opts = |query: &str, max_rows, max_bytes, secs| {
+            Command::Mcp(mcp::Options {
+                query: query.into(),
+                max_rows,
+                max_bytes,
+                timeout: std::time::Duration::from_secs(secs),
+            })
+        };
+        assert_eq!(
+            parse(&["mcp"]).unwrap(),
+            opts("http://127.0.0.1:8815", 50, 32768, 30)
+        );
+        assert_eq!(
+            parse(&[
+                "mcp",
+                "--timeout=5",
+                "--max-rows",
+                "7",
+                "--query",
+                "http://h:1",
+                "--max-bytes",
+                "1000"
+            ])
+            .unwrap(),
+            opts("http://h:1", 7, 1000, 5)
+        );
+        for args in [
+            &["mcp", "--max-rows", "0"][..],
+            &["mcp", "--max-rows", "10001"],
+            &["mcp", "--timeout", "-1"],
+            &["mcp", "--max-bytes", "x"],
+            &["mcp", "--query"],
+            &["mcp", "--query", "a", "--query", "b"],
+            &["mcp", "--port", "1"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["mcp", "--help"]).unwrap(), Command::Help);
+        assert!(HELP.contains("\n  mcp [--query"), "{HELP}");
     }
 
     #[tokio::test]

@@ -324,6 +324,14 @@ acme-docs-assistant agent-7f9c us-west-2  production @acme/docs-assistant    doc
 
 **JDBC.** Tools such as DBeaver connect with Apache Arrow's Flight SQL JDBC driver at `jdbc:arrow-flight-sql://127.0.0.1:8815?useEncryption=false`.
 
+**MCP.** `spurdb mcp` is a read-only MCP server on stdio, so an agent can query its traces without an ADBC client. Register it with Claude Code:
+
+```bash
+claude mcp add spurdb -- spurdb mcp
+```
+
+It offers four tools: `query` (one SQL query, under the same rules as above), `describe_traces`, `recent_failed_sessions` and `token_usage_by_model`. Results are capped at 50 rows and 32 KiB of JSON, and each cell at 2 KiB; `truncated: true` in a result means the query should be narrowed. `--query` points at another query service (default `http://127.0.0.1:8815`), and `--max-rows`, `--max-bytes` and `--timeout` (seconds, default 30) change the limits.
+
 ### Browse traces in the SpurDB UI
 
 Open <http://127.0.0.1:8080> in a browser. If SpurDB runs on a remote server such as an EC2 instance, forward the UI port over SSH instead of opening it to the network (the UI has no sign-in), then open the same URL on your machine:

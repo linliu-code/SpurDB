@@ -43,12 +43,12 @@ run "cargo test --no-default-features"   cargo test --no-default-features --feat
 if [ "${SPURDB_HOOK_SKIP_DUCKDB:-}" = 1 ]; then
   echo "pre-commit: SPURDB_HOOK_SKIP_DUCKDB=1, skipping duckdb-engine,dashboard gates (CI still runs them)"
 else
-  run "clippy duckdb" cargo clippy --no-default-features --all-targets --features duckdb-engine,dashboard,grpc -- -D warnings
-  run "clippy production" cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,grpc -- -D warnings
+  run "clippy duckdb" cargo clippy --no-default-features --all-targets --features duckdb-engine,dashboard,grpc,mcp -- -D warnings
+  run "clippy production" cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,grpc,mcp -- -D warnings
   run "test duckdb lib" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service
   run "test query snapshot" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests
-  run "test server" cargo test --no-default-features --features duckdb-engine,dashboard --lib server
-  run "test duckdb it" cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server
+  run "test server" cargo test --no-default-features --features duckdb-engine,dashboard,mcp --lib server
+  run "test duckdb it" cargo test --no-default-features --features duckdb-engine,dashboard,mcp --test read_path --test dashboard --test server --test mcp
 fi
 
 if [ "$fail" -ne 0 ]; then
