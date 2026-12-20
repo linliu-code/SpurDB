@@ -27,6 +27,8 @@ exempt=(
   ':!NOTICE'
   ':!licenses/'
   ':!dashboard/licenses/'
+  # Vendored third-party crates keep their own license headers (vendor/*/README.md says where from).
+  ':!vendor/'
   # Contributor Covenant text, under CC BY 4.0.
   ':!CODE_OF_CONDUCT.md'
   # GitHub copies it into every PR description.

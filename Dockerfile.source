@@ -27,6 +27,7 @@ RUN apt-get update \
 # .cargo/config.toml carries the rustflags, so it must be here before any build.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY .cargo ./.cargo
+COPY vendor ./vendor
 RUN mkdir -p src/bin \
  && echo '' > src/lib.rs \
  && echo 'fn main() {}' > src/bin/spurdb.rs \

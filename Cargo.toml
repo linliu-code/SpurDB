@@ -161,3 +161,7 @@ inherits = "release"
 lto = "thin"
 # release keeps debug = 1; with bundled DuckDB that fills the runner disk.
 debug = false
+
+# iceberg-catalog-glue 0.11.0 with apache/iceberg-rust#3488's timestamptz mapping; see vendor/iceberg-catalog-glue/README.md.
+[patch.crates-io]
+iceberg-catalog-glue = { path = "vendor/iceberg-catalog-glue" }

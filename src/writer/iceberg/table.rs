@@ -40,21 +40,7 @@ pub(crate) async fn open_table(
         crate::common::catalog::check_table_location(&existing, location.as_deref())?;
         existing
     } else {
-        let schema = iceberg_schema_for(schema_version)?;
-        let spec = partition_spec(&schema)?;
-        let creation = TableCreation::builder()
-            .name(table.to_string())
-            .location_opt(location)
-            .schema(schema)
-            .partition_spec(spec)
-            .properties([
-                (TABLE_VERSION_PROP.to_string(), TABLE_VERSION.to_string()),
-                (
-                    crate::common::schema::VERSION_METADATA_KEY.to_string(),
-                    schema_version.as_str().to_string(),
-                ),
-            ])
-            .build();
+        let creation = table_creation(table, location, schema_version)?;
         catalog
             .create_table(ident.namespace(), creation)
             .await
@@ -62,6 +48,28 @@ pub(crate) async fn open_table(
     };
 
     Ok((ident, table))
+}
+
+fn table_creation(
+    table: &str,
+    location: Option<String>,
+    schema_version: crate::common::schema::SchemaVersion,
+) -> Result<TableCreation, SinkError> {
+    let schema = iceberg_schema_for(schema_version)?;
+    let spec = partition_spec(&schema)?;
+    Ok(TableCreation::builder()
+        .name(table.to_string())
+        .location_opt(location)
+        .schema(schema)
+        .partition_spec(spec)
+        .properties([
+            (TABLE_VERSION_PROP.to_string(), TABLE_VERSION.to_string()),
+            (
+                crate::common::schema::VERSION_METADATA_KEY.to_string(),
+                schema_version.as_str().to_string(),
+            ),
+        ])
+        .build())
 }
 
 /// Matches the table schema: time columns are UTC `timestamptz` values.
@@ -319,6 +327,46 @@ pub(crate) fn validate_writer_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn glue_accepts_the_traces_table_schema() {
+        use iceberg::CatalogBuilder;
+        // Glue converts the schema after writing metadata and before its API call, so a closed
+        // port separates the two: a conversion error, or a connection error once past it.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let dir = scratch("glue-schema");
+        let glue = iceberg_catalog_glue::GlueCatalogBuilder::default()
+            .with_storage_factory(Arc::new(
+                iceberg_storage_opendal::OpenDalResolvingStorageFactory::new(),
+            ))
+            .load(
+                "glue",
+                std::collections::HashMap::from([
+                    ("uri".to_string(), uri),
+                    ("warehouse".to_string(), format!("file://{}", dir.display())),
+                    ("region_name".to_string(), "us-east-1".to_string()),
+                    ("aws_access_key_id".to_string(), "ak".to_string()),
+                    ("aws_secret_access_key".to_string(), "sk".to_string()),
+                ]),
+            )
+            .await
+            .unwrap();
+        let creation = table_creation(
+            "traces",
+            Some(format!("file://{}/traces", dir.display())),
+            crate::common::schema::SchemaVersion::V1,
+        )
+        .unwrap();
+        let err = glue
+            .create_table(&NamespaceIdent::new("ns".into()), creation)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("is not supported"), "{err}");
+        assert!(err.to_lowercase().contains("dispatch"), "{err}");
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
