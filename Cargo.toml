@@ -36,7 +36,7 @@ grpc = ["dep:tonic", "dep:prost-types", "opentelemetry-proto/gen-tonic"]
 duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 # The engine with DuckDB built from its bundled source, for every shipped binary.
 # Internal; consumers only see the Flight SQL interface.
-duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
+duckdb-bundled = ["duckdb-engine", "duckdb/bundled", "duckdb/parquet", "duckdb/json", "duckdb/bundled-icu"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
@@ -149,6 +149,10 @@ optional = true
 # lint off wholesale.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+# macOS: a debug binary whose __eh_frame passes 16 MiB cannot unwind, so every panic aborts.
+[profile.dev.package."*"]
+opt-level = 1
 
 # Symbol names for flamegraphs. debug=1 is line-table only, not full DWARF,
 # so the binary grows but codegen is unchanged.

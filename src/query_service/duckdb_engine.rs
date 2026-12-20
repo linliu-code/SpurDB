@@ -594,6 +594,45 @@ fn parquet_location(raw: &str) -> Result<String, ReadError> {
         .ok_or_else(|| ReadError::Internal("the Parquet location is not UTF-8".into()))
 }
 
+/// Where DuckDB looks for extensions it has to fetch: set both to run from a mirror or a
+/// pre-filled directory. parquet, json and icu are built in and never fetched.
+fn extension_settings(conn: &duckdb::Connection) -> Result<(), ReadError> {
+    let mut sql = String::new();
+    if let Some(dir) = setting("SPURDB_DUCKDB_EXTENSION_DIRECTORY") {
+        sql += &format!("SET extension_directory = '{}';", quote(&dir));
+    }
+    if let Some(url) = extension_repository() {
+        let url = quote(&url);
+        sql += &format!(
+            "SET custom_extension_repository = '{url}'; SET autoinstall_extension_repository = '{url}';"
+        );
+    }
+    conn.execute_batch(&sql).map_err(engine_err)
+}
+
+fn setting(var: &'static str) -> Option<String> {
+    Some(crate::common::config::string(var, "")).filter(|v| !v.is_empty())
+}
+
+fn extension_repository() -> Option<String> {
+    setting("SPURDB_DUCKDB_EXTENSION_REPOSITORY")
+}
+
+// LOAD first: a built-in extension loads without INSTALL, which would reach the repository.
+fn load_extensions(conn: &duckdb::Connection, names: &[&str]) -> Result<(), ReadError> {
+    for name in names {
+        if conn.execute_batch(&format!("LOAD {name};")).is_ok() {
+            continue;
+        }
+        conn.execute_batch(&format!("INSTALL {name}; LOAD {name};"))
+            .map_err(|e| ReadError::Extension {
+                name: (*name).to_string(),
+                detail: e.to_string(),
+            })?;
+    }
+    Ok(())
+}
+
 const S3_SECRET: &str = "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto)";
 
 fn tls_certificate_file() -> Option<String> {
@@ -673,10 +712,13 @@ impl DuckDbEngine {
             Source::Iceberg { .. } => "iceberg",
             Source::Parquet { .. } => "parquet",
         };
-        // ponytail: extensions download at startup; bake them into the image.
+        conn.execute_batch("SET allow_persistent_secrets = false;")
+            .map_err(engine_err)?;
+        extension_settings(&conn)?;
+        load_extensions(&conn, &[format, "icu", "json"])?;
         // GLOBAL because query connections are clones, which a session SET misses.
         conn.execute_batch(&format!(
-            "SET allow_persistent_secrets = false; INSTALL {format}; LOAD {format}; INSTALL icu; LOAD icu; INSTALL json; LOAD json; SET GLOBAL TimeZone = 'UTC'; SET GLOBAL threads = {};",
+            "SET GLOBAL TimeZone = 'UTC'; SET GLOBAL threads = {};",
             crate::common::compute_resources::available_cores().get()
         ))
         .map_err(engine_err)?;
@@ -684,8 +726,9 @@ impl DuckDbEngine {
         let mut allowed_directories = vec![allowed];
         let mut gcs_credentials = None;
         if location.starts_with("s3://") {
+            load_extensions(&conn, &["httpfs", "aws"])?;
             conn.execute_batch(&format!(
-                "INSTALL httpfs; LOAD httpfs; INSTALL aws; LOAD aws; SET GLOBAL enable_server_cert_verification = true; {S3_SECRET};"
+                "SET GLOBAL enable_server_cert_verification = true; {S3_SECRET};"
             ))
             .map_err(engine_err)?;
             // DuckDB 2.0 also restricts the CA bundle read used to verify S3 TLS.
@@ -693,10 +736,9 @@ impl DuckDbEngine {
                 allow_tls_certificate(&conn, &file)?;
             }
         } else if gcs::is_gcs(&location) {
-            conn.execute_batch(
-                "INSTALL httpfs; LOAD httpfs; SET GLOBAL enable_server_cert_verification = true;",
-            )
-            .map_err(engine_err)?;
+            load_extensions(&conn, &["httpfs"])?;
+            conn.execute_batch("SET GLOBAL enable_server_cert_verification = true;")
+                .map_err(engine_err)?;
             if let Some(file) = tls_certificate_file() {
                 allow_tls_certificate(&conn, &file)?;
             }
@@ -1336,5 +1378,215 @@ mod tests {
                 "{shape}"
             );
         }
+    }
+
+    // Runs `test` in a child test process, so the env vars it sets can't race other tests.
+    fn in_child(name: &str, test: impl FnOnce()) {
+        const MARKER: &str = "SPURDB_TEST_EXTENSIONS_CHILD";
+        if std::env::var(MARKER).as_deref() == Ok(name) {
+            return test();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("query_service::duckdb_engine::tests::{name}"),
+                "--exact",
+                "--nocapture",
+            ])
+            .env(MARKER, name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spurdb-ext-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // Nothing listens on port 9, so any extension download fails.
+    const NO_REPOSITORY: &str = "http://127.0.0.1:9";
+
+    fn offline_parquet_engine(
+        extensions: &std::path::Path,
+        table: &std::path::Path,
+    ) -> DuckDbEngine {
+        offline_parquet_engine_with_caching(extensions, table, Some("off"), None)
+    }
+
+    fn offline_parquet_engine_with_caching(
+        extensions: &std::path::Path,
+        table: &std::path::Path,
+        caching: Option<&str>,
+        cache_dir: Option<&str>,
+    ) -> DuckDbEngine {
+        temp_env::with_vars(
+            [
+                (
+                    "SPURDB_DUCKDB_EXTENSION_DIRECTORY",
+                    Some(extensions.to_str().unwrap()),
+                ),
+                ("SPURDB_DUCKDB_EXTENSION_REPOSITORY", Some(NO_REPOSITORY)),
+                ("SPURDB_QUERY_FILE_CACHING_ENABLED", caching),
+                ("SPURDB_QUERY_CACHE_DIR", cache_dir),
+            ],
+            || {
+                tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(DuckDbEngine::new(Source::Parquet {
+                        location: table.display().to_string(),
+                    }))
+            },
+        )
+        .expect("a local Parquet engine starts with extension downloads blocked")
+    }
+
+    #[test]
+    fn a_parquet_engine_starts_with_extension_downloads_blocked() {
+        in_child(
+            "a_parquet_engine_starts_with_extension_downloads_blocked",
+            || {
+                let (extensions, table) = (scratch("dir"), scratch("table"));
+                let engine = offline_parquet_engine(&extensions, &table);
+                use futures::TryStreamExt;
+                let rows: Vec<RecordBatch> =
+                    tokio::runtime::Runtime::new().unwrap().block_on(async {
+                        engine
+                            .query("SELECT count(*) AS n FROM traces")
+                            .await
+                            .unwrap()
+                            .batches
+                            .try_collect()
+                            .await
+                            .unwrap()
+                    });
+                assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+                // The engine locks file access, so ask a fresh connection: static registration is per process.
+                let conn = duckdb::Connection::open_in_memory().unwrap();
+                let mut modes = conn
+                .prepare("SELECT extension_name, install_mode::VARCHAR FROM duckdb_extensions() WHERE extension_name IN ('core_functions', 'parquet', 'json', 'icu') ORDER BY 1")
+                .unwrap();
+                let modes: Vec<(String, String)> = modes
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                println!("{modes:?}");
+                for name in ["icu", "json", "parquet"] {
+                    assert!(
+                        modes.contains(&(name.into(), "STATICALLY_LINKED".into())),
+                        "{name} is not statically linked: {modes:?}"
+                    );
+                }
+                drop(conn);
+                std::fs::remove_dir_all(extensions).unwrap();
+                std::fs::remove_dir_all(table).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn a_parquet_engine_starts_offline_with_file_caching_at_its_default() {
+        in_child(
+            "a_parquet_engine_starts_offline_with_file_caching_at_its_default",
+            || {
+                let (extensions, table, cache) =
+                    (scratch("dir"), scratch("table"), scratch("cache"));
+                let engine = offline_parquet_engine_with_caching(
+                    &extensions,
+                    &table,
+                    None,
+                    Some(cache.to_str().unwrap()),
+                );
+                use futures::TryStreamExt;
+                let rows: Vec<RecordBatch> =
+                    tokio::runtime::Runtime::new().unwrap().block_on(async {
+                        engine
+                            .query("SELECT count(*) AS n FROM traces")
+                            .await
+                            .unwrap()
+                            .batches
+                            .try_collect()
+                            .await
+                            .unwrap()
+                    });
+                assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+                drop(engine);
+                for dir in [extensions, table, cache] {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn the_extension_directory_and_repository_settings_reach_duckdb() {
+        in_child(
+            "the_extension_directory_and_repository_settings_reach_duckdb",
+            || {
+                let (extensions, table) = (scratch("dir"), scratch("table"));
+                let engine = offline_parquet_engine(&extensions, &table);
+                let conn = engine.db.lock().unwrap();
+                for (setting, expected) in [
+                    ("extension_directory", extensions.to_str().unwrap()),
+                    ("custom_extension_repository", NO_REPOSITORY),
+                    ("autoinstall_extension_repository", NO_REPOSITORY),
+                ] {
+                    let value: String = conn
+                        .query_row(&format!("SELECT current_setting('{setting}')"), [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(value, expected, "{setting}");
+                }
+                drop(conn);
+                std::fs::remove_dir_all(extensions).unwrap();
+                std::fs::remove_dir_all(table).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn an_extension_that_cannot_be_fetched_is_named_in_the_error() {
+        in_child(
+            "an_extension_that_cannot_be_fetched_is_named_in_the_error",
+            || {
+                let extensions = scratch("dir");
+                let conn = duckdb::Connection::open_in_memory().unwrap();
+                let error = temp_env::with_vars(
+                    [
+                        (
+                            "SPURDB_DUCKDB_EXTENSION_DIRECTORY",
+                            Some(extensions.to_str().unwrap()),
+                        ),
+                        ("SPURDB_DUCKDB_EXTENSION_REPOSITORY", Some(NO_REPOSITORY)),
+                    ],
+                    || {
+                        extension_settings(&conn)?;
+                        load_extensions(&conn, &["iceberg"])
+                    },
+                )
+                .expect_err("iceberg is not built in, and the repository is unreachable")
+                .to_string();
+                assert!(
+                    error.contains("could not load DuckDB extension \"iceberg\""),
+                    "{error}"
+                );
+                assert!(error.contains("127.0.0.1:9"), "{error}");
+                std::fs::remove_dir_all(extensions).unwrap();
+            },
+        );
     }
 }

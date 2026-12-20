@@ -19,6 +19,9 @@ fn main() {
     println!("cargo:rustc-cfg=duckdb_prebuilt_static");
     for lib in [
         "core_functions_extension",
+        "parquet_extension",
+        "json_extension",
+        "icu_extension",
         "duckdb_loadable_extensions",
         "duckdb_httplib",
     ] {

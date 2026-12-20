@@ -89,10 +89,20 @@ fn settings(
 }
 
 pub(super) fn configure(conn: &Connection) -> Result<Option<String>, ReadError> {
-    configure_with(conn, |conn| {
-        conn.execute_batch("INSTALL cache_httpfs FROM community; LOAD cache_httpfs;")
-            .map_err(engine_err)
-    })
+    configure_with(conn, load_cache_httpfs)
+}
+
+fn load_cache_httpfs(conn: &Connection) -> Result<(), ReadError> {
+    if conn.execute_batch("LOAD cache_httpfs;").is_ok() {
+        return Ok(());
+    }
+    // A configured mirror serves the community extension too.
+    let from = super::extension_repository()
+        .map_or("community".to_string(), |url| format!("'{}'", quote(&url)));
+    conn.execute_batch(&format!(
+        "INSTALL cache_httpfs FROM {from}; LOAD cache_httpfs;"
+    ))
+    .map_err(engine_err)
 }
 
 fn configure_with(
@@ -199,6 +209,34 @@ mod tests {
             output.status.success() && stdout.contains(COMPLETED),
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn cache_httpfs_installs_from_the_configured_repository() {
+        isolated_environment_test(
+            "cache_httpfs_installs_from_the_configured_repository",
+            || {
+                let extensions = tempdir();
+                std::fs::create_dir_all(&extensions).unwrap();
+                let conn = Connection::open_in_memory().unwrap();
+                conn.execute_batch(&format!(
+                    "SET extension_directory = '{}';",
+                    quote(extensions.to_str().unwrap())
+                ))
+                .unwrap();
+                // Nothing listens on port 9: the error names the URL DuckDB tried.
+                let error = temp_env::with_var(
+                    "SPURDB_DUCKDB_EXTENSION_REPOSITORY",
+                    Some("http://127.0.0.1:9"),
+                    || load_cache_httpfs(&conn),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("http://127.0.0.1:9/"), "{error}");
+                drop(conn);
+                std::fs::remove_dir_all(extensions).unwrap();
+            },
         );
     }
 

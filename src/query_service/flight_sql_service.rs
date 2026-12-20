@@ -51,7 +51,8 @@ pub(crate) fn to_status(e: ReadError) -> Status {
         ReadError::Rejected(_) | ReadError::InvalidQuery(_) => {
             Status::invalid_argument(e.to_string())
         }
-        ReadError::Internal(detail) => {
+        ReadError::Internal(_) | ReadError::Extension { .. } => {
+            let detail = e.to_string();
             tracing::error!(%detail, "read query failed");
             Status::internal("query failed")
         }
@@ -69,7 +70,7 @@ fn outcome(e: &ReadError) -> &'static str {
     match e {
         ReadError::Rejected(_) => "rejected",
         ReadError::InvalidQuery(_) => "invalid",
-        ReadError::Internal(_) => "internal",
+        ReadError::Internal(_) | ReadError::Extension { .. } => "internal",
         ReadError::Limit(LimitError::Busy) => "busy",
         ReadError::Limit(LimitError::TimedOut(_)) => "timeout",
         ReadError::Limit(LimitError::TooManyRows(_)) => "row_cap",

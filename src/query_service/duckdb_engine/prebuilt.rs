@@ -11,6 +11,9 @@ type Describe = unsafe extern "C" fn(*mut c_void) -> i32;
 unsafe extern "C" {
     fn duckdb_register_static_extension(describe: Describe) -> i32;
     fn duckdb_extension_core_functions_describe(descriptor: *mut c_void) -> i32;
+    fn duckdb_extension_parquet_describe(descriptor: *mut c_void) -> i32;
+    fn duckdb_extension_json_describe(descriptor: *mut c_void) -> i32;
+    fn duckdb_extension_icu_describe(descriptor: *mut c_void) -> i32;
     fn duckdb_extension_loadable_extensions_describe(descriptor: *mut c_void) -> i32;
     fn duckdb_extension_httplib_describe(descriptor: *mut c_void) -> i32;
 }
@@ -20,6 +23,9 @@ unsafe extern "C" {
 fn register() {
     for describe in [
         duckdb_extension_core_functions_describe as Describe,
+        duckdb_extension_parquet_describe,
+        duckdb_extension_json_describe,
+        duckdb_extension_icu_describe,
         duckdb_extension_loadable_extensions_describe,
         duckdb_extension_httplib_describe,
     ] {

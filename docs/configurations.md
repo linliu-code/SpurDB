@@ -148,8 +148,26 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_QUERY_CACHE_MIN_FREE_DISK_BYTES` | `1073741824` (1 GiB) | Free space kept on the cache filesystem. Cached blocks are evicted to hold it |
 | `SPURDB_QUERY_SERVICE_CACHE_MAX_FILE_HANDLES` | `1000` | Open remote-file handles kept in the cache. Size it to at least the data files a typical query reads after partition pruning |
 | `SPURDB_QUERY_SERVICE_CACHE_MAX_METADATA_FILES` | `1000` | Remote files whose metadata is kept in the cache. Size it like the file-handle limit |
+| `SPURDB_DUCKDB_EXTENSION_DIRECTORY` | DuckDB's (`~/.duckdb/extensions`) | Where DuckDB stores and looks for the extensions it fetches |
+| `SPURDB_DUCKDB_EXTENSION_REPOSITORY` | DuckDB's (`http://extensions.duckdb.org`, plus the community repository for `cache_httpfs`) | Repository to fetch every extension from, for example a mirror |
 
 The four cache-sizing settings apply only when file caching is on. If DuckDB's `cache_httpfs` extension is unavailable for the platform, SpurDB logs a warning and starts without file caching.
+
+The `parquet`, `json` and `icu` extensions are built into SpurDB, so a local Parquet table needs no extension download. Iceberg tables need `iceberg`, S3 and GCS need `httpfs` (and `aws` for S3), and file caching needs `cache_httpfs`. DuckDB fetches these on first start. Without network access, use a mirror or a directory that already holds them. When the writer and the query service run in one process (the default `--services`) and the query service can't load an extension, the writer keeps accepting traces and the log says which extension failed. The query service stays down until a restart, so restart once a mirror or the extension directory is in place. The writer starts serving before the query service, so any other query service startup error (a port in use, a bad setting) stops a writer that may already have accepted traces; those are durable.
+
+### Running Iceberg mode offline
+
+The query service needs DuckDB's `iceberg` extension and its `avro` dependency. On a host with network access, download both for the target's DuckDB version and platform (for example `v2.0.1` and `linux_amd64`; `osx_arm64` on Apple silicon):
+
+```bash
+dir=/opt/spurdb/duckdb-extensions/v2.0.1/linux_amd64
+mkdir -p "$dir"
+for ext in iceberg avro; do
+  curl -fsSL "http://extensions.duckdb.org/v2.0.1/linux_amd64/$ext.duckdb_extension.gz" | gunzip > "$dir/$ext.duckdb_extension"
+done
+```
+
+Copy `/opt/spurdb/duckdb-extensions` to the offline host and set `SPURDB_DUCKDB_EXTENSION_DIRECTORY=/opt/spurdb/duckdb-extensions`. For S3 or GCS, add `httpfs` (and `aws` for S3) to the list; with file caching on, also add `cache_httpfs` from `http://community-extensions.duckdb.org`; without it the query service starts without file caching.
 
 ## Dashboard
 

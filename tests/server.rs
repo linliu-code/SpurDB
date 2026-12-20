@@ -51,6 +51,16 @@ fn addresses() -> Vec<String> {
 }
 
 fn start(dir: &Directory, name: &str, args: &[&str], addr: &[String]) -> Server {
+    start_with(dir, name, args, addr, &[])
+}
+
+fn start_with(
+    dir: &Directory,
+    name: &str,
+    args: &[&str],
+    addr: &[String],
+    env: &[(&str, &str)],
+) -> Server {
     let log = dir.0.join(format!("{name}.log"));
     let file = std::fs::File::create(&log).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spurdb"));
@@ -87,6 +97,7 @@ fn start(dir: &Directory, name: &str, args: &[&str], addr: &[String]) -> Server 
     if args == ["--services", "query_service"] {
         cmd.env("SPURDB_WRITER_HOST", "invalid");
     }
+    cmd.envs(env.iter().copied());
     Server {
         child: cmd.spawn().unwrap(),
         log,
@@ -314,4 +325,104 @@ fn spurdb_alone_or_help_prints_usage_without_starting() {
             "{args:?}: {out}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_writer_keeps_serving_when_a_duckdb_extension_cannot_be_fetched() {
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "spurdb-test-ext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let extensions = dir.0.join("extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    let addr = addresses();
+    // Iceberg mode needs the iceberg extension, which is not built in; nothing listens on port 9.
+    let mut server = start_with(
+        &dir,
+        "iceberg",
+        &[],
+        &addr,
+        &[
+            (
+                "SPURDB_DUCKDB_EXTENSION_DIRECTORY",
+                extensions.to_str().unwrap(),
+            ),
+            ("SPURDB_DUCKDB_EXTENSION_REPOSITORY", "http://127.0.0.1:9"),
+        ],
+    );
+    healthy(&mut server, &addr[0]).await;
+    write(&addr[0]).await;
+    // The writer serves before the query service gives up, so wait for the failure line.
+    let mut log = String::new();
+    for _ in 0..200 {
+        log = std::fs::read_to_string(&server.log).unwrap();
+        if log.contains("query service failed to start") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(log.contains("query service failed to start"), "{log}");
+    healthy(&mut server, &addr[0]).await;
+    write(&addr[0]).await;
+    assert!(
+        log.contains("could not load DuckDB extension \"iceberg\""),
+        "{log}"
+    );
+    assert!(tokio::net::TcpStream::connect(&addr[1]).await.is_err());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn one_io_thread_serves_writes_while_an_extension_fetch_hangs() {
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "spurdb-test-ext-hang-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let extensions = dir.0.join("extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    // Connections complete in the backlog and never get a response, so INSTALL blocks.
+    let mirror = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let repository = format!("http://{}", mirror.local_addr().unwrap());
+    let addr = addresses();
+    let mut server = start_with(
+        &dir,
+        "iceberg",
+        &[],
+        &addr,
+        &[
+            ("SPURDB_WRITER_NUM_IO_THREADS", "1"),
+            (
+                "SPURDB_DUCKDB_EXTENSION_DIRECTORY",
+                extensions.to_str().unwrap(),
+            ),
+            ("SPURDB_DUCKDB_EXTENSION_REPOSITORY", repository.as_str()),
+        ],
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        healthy(&mut server, &addr[0]).await;
+        write(&addr[0]).await;
+    })
+    .await
+    .expect("the writer stalled behind the extension fetch");
+    let log = std::fs::read_to_string(&server.log).unwrap();
+    assert!(!log.contains("query service failed to start"), "{log}");
+    drop(mirror);
+    for _ in 0..600 {
+        if std::fs::read_to_string(&server.log)
+            .unwrap()
+            .contains("query service failed to start")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server.stop().await;
 }

@@ -27,6 +27,9 @@ pub enum ReadError {
     Internal(String),
     #[error(transparent)]
     Limit(#[from] execution_limits::LimitError),
+    /// Startup only: the server keeps writing without the query service.
+    #[error("could not load DuckDB extension \"{name}\": {detail}")]
+    Extension { name: String, detail: String },
 }
 
 #[async_trait::async_trait]

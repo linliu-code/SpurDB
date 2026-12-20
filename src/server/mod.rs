@@ -231,6 +231,7 @@ async fn run(storage_path: &str, write_enabled: bool, read_enabled: bool) -> Res
     crate::common::telemetry::init_tracing()?;
     let metrics = crate::common::telemetry::init_metrics()?;
     let (stop, stopped) = watch::channel(false);
+    // Awaited first: the writer creates a fresh Iceberg table before the reader opens it.
     let writer = if write_enabled {
         Some(
             writer::prepare(
@@ -242,29 +243,62 @@ async fn run(storage_path: &str, write_enabled: bool, read_enabled: bool) -> Res
     } else {
         None
     };
-    // The writer creates a fresh Iceberg table before the reader opens it.
-    let reader = if read_enabled {
-        Some(query_service::prepare(storage_path, metrics.clone()).await?)
-    } else {
-        None
-    };
     let runtime_metrics =
         crate::common::telemetry::spawn_runtime_metrics(std::time::Duration::from_secs(5));
     let mut tasks = JoinSet::new();
+    let write_enabled = writer.is_some();
+    // Serve writes before the reader starts: an extension fetch can wait out DuckDB's HTTP timeout.
     if let Some(writer) = writer {
         spawn_service(&mut tasks, stop.clone(), writer.serve(stopped.clone()));
     }
-    if let Some(reader) = reader {
-        reader.spawn(&mut tasks, &stop, &stopped);
+    let signal = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+        })
+    };
+    if read_enabled {
+        let path = storage_path.to_string();
+        let metrics = metrics.clone();
+        // Blocking pool: DuckDB's INSTALL is synchronous and would hold a writer I/O worker.
+        let mut prepare = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(query_service::prepare(&path, metrics))
+        });
+        let prepared = tokio::select! {
+            joined = &mut prepare => Some(joined.map_err(Box::<dyn std::error::Error + Send + Sync>::from).and_then(|r| r)),
+            () = wait_for_shutdown(stopped.clone()) => {
+                prepare.abort();
+                None
+            }
+        };
+        match prepared {
+            None => {}
+            Some(Ok(reader)) => reader.spawn(&mut tasks, &stop, &stopped),
+            // An extension that can't be fetched (offline, no mirror) must not stop writes.
+            Some(Err(error)) if write_enabled && is_extension_failure(&*error) => {
+                tracing::error!(error = %crate::common::telemetry::redact(&error.to_string()), "query service failed to start; continuing with the writer only");
+            }
+            Some(Err(error)) => {
+                let _ = stop.send(true);
+                let _ = finish_services(&mut tasks).await;
+                signal.abort();
+                runtime_metrics.abort();
+                return Err(error);
+            }
+        }
     }
-    let signal = tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = stop.send(true);
-    });
     let result = finish_services(&mut tasks).await;
     signal.abort();
     runtime_metrics.abort();
     result
+}
+
+fn is_extension_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<crate::query_service::ReadError>(),
+        Some(crate::query_service::ReadError::Extension { .. })
+    )
 }
 
 fn spawn_service(
