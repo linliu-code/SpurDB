@@ -452,6 +452,13 @@ async fn commit_files(
         &guard.files,
     ));
     guard.landed();
+    // Off the commit gate: a slow delete must not hold up the next commit.
+    tokio::spawn({
+        let committed = committed.clone();
+        async move {
+            crate::writer::iceberg::metadata::delete_dropped_metadata(&base, &committed).await;
+        }
+    });
     *table.lock().unwrap() = committed;
     Ok(())
 }

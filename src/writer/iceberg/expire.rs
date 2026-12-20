@@ -64,6 +64,7 @@ pub async fn expire_once_retaining(
         .await
         .map_err(|e| SinkError::Storage(format!("expire: commit {ident:?}: {e}")))?;
     let commit_ms = commit_started.elapsed().as_millis();
+    crate::writer::iceberg::metadata::delete_dropped_metadata(&table, &after).await;
     let remaining = after.metadata().snapshots().len();
 
     let kept: std::collections::HashSet<i64> = after

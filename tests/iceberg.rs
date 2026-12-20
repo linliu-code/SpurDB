@@ -2777,3 +2777,104 @@ async fn recovery_respects_live_file_claims() {
     );
     assert_eq!(row_count(catalog.as_ref(), &ident()).await, 2);
 }
+
+async fn set_props(catalog: &dyn iceberg::Catalog, props: &[(&str, &str)]) {
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    let table = catalog.load_table(&ident()).await.expect("load");
+    let tx = Transaction::new(&table);
+    let action = props
+        .iter()
+        .fold(tx.update_table_properties(), |a, (k, v)| {
+            a.set(k.to_string(), v.to_string())
+        });
+    action
+        .apply(tx)
+        .expect("stage props")
+        .commit(catalog)
+        .await
+        .expect("commit props");
+}
+
+fn metadata_jsons(dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    walk(dir)
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".metadata.json"))
+        .collect()
+}
+
+async fn flush_more(sink: &mut TestIcebergWriter, n: usize) {
+    for i in 0..n {
+        sink.append(&records(&[&format!("more{i}")]))
+            .expect("append");
+        flush_and_publish(sink).await.expect("flush");
+    }
+}
+
+/// The deletes run off the commit gate, so poll for them.
+async fn settles_to(dir: &std::path::Path, want: &std::collections::BTreeSet<std::path::PathBuf>) {
+    for _ in 0..100 {
+        if &metadata_jsons(dir) == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(&metadata_jsons(dir), want);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_delete_metadata_json_files_that_fall_off_the_log() {
+    let (dir, catalog, mut sink) = flushed("meta-delete", 1).await;
+    set_props(
+        catalog.as_ref(),
+        &[("write.metadata.previous-versions-max", "3")],
+    )
+    .await;
+    flush_more(&mut sink, 8).await;
+    let table = sink.reload().await.expect("reload");
+    assert_eq!(table.metadata().metadata_log().len(), 3);
+    let want: std::collections::BTreeSet<_> = table
+        .metadata()
+        .metadata_log()
+        .iter()
+        .map(|l| local(&l.metadata_file))
+        .chain([local(table.metadata_location().expect("location"))])
+        .collect();
+    settles_to(&dir, &want).await;
+
+    // Expiry commits too, and must not leave its own predecessor behind.
+    spurdb::writer::iceberg::expire::expire_once(
+        catalog.as_ref(),
+        &ident(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .expect("expire");
+    let table = sink.reload().await.expect("reload");
+    let want: std::collections::BTreeSet<_> = table
+        .metadata()
+        .metadata_log()
+        .iter()
+        .map(|l| local(&l.metadata_file))
+        .chain([local(table.metadata_location().expect("location"))])
+        .collect();
+    settles_to(&dir, &want).await;
+    let rows: usize = read_all(&sink).await.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 9);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_after_commit_false_keeps_every_metadata_json() {
+    let (dir, catalog, mut sink) = flushed("meta-keep", 1).await;
+    set_props(
+        catalog.as_ref(),
+        &[
+            ("write.metadata.previous-versions-max", "3"),
+            ("write.metadata.delete-after-commit.enabled", "false"),
+        ],
+    )
+    .await;
+    let before = metadata_jsons(&dir).len();
+    flush_more(&mut sink, 8).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(metadata_jsons(&dir).len(), before + 8);
+}

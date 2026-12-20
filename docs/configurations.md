@@ -117,6 +117,8 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_ICEBERG_EXPIRE_INTERVAL_MS` | `900000` | How often the writer expires snapshots and deletes the files only they referenced. `off` disables expiry |
 | `SPURDB_ICEBERG_EXPIRE_OLDER_THAN_MS` | `86400000` | Snapshots older than this expire. The newest 10 are always kept |
 
+Every commit also deletes the `metadata.json` files that fall off the table's metadata log. The log holds `write.metadata.previous-versions-max` entries, 100 by default. To keep those files, set the table property `write.metadata.delete-after-commit.enabled` to `false` (any value other than `true` keeps them). Unlike Java Iceberg, where this property defaults to `false`, SpurDB defaults it to `true`, because nothing else deletes these files. A query service that has not refreshed its catalog for longer than the log covers (about 200 seconds at the default 2-second commit interval) reads a deleted file and fails, instead of serving stale data. Keep `SPURDB_QUERY_CATALOG_PRE_FETCH_MS` well below that, or raise `write.metadata.previous-versions-max`.
+
 ## Writer
 
 | Variable | Default | Description |

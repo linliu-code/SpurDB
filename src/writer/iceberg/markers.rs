@@ -592,12 +592,13 @@ async fn recover_with(
     let adopted = data_files.len();
     let tx = iceberg::transaction::Transaction::new(&table);
     let action = tx.fast_append().add_data_files(data_files);
-    action
+    let committed = action
         .apply(tx)
         .map_err(|e| SinkError::Flush(format!("recover: stage fast_append: {e}")))?
         .commit(catalog)
         .await
         .map_err(|e| SinkError::Flush(format!("recover: commit: {e}")))?;
+    crate::writer::iceberg::metadata::delete_dropped_metadata(&table, &committed).await;
 
     // After the commit, never before.
     delete_markers(&file_io, &adopting).await;

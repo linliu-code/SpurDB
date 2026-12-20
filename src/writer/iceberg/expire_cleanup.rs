@@ -82,7 +82,8 @@ pub async fn clean(
     add_new(&mut keep, &mut retained, &after).await?;
 
     // An unreadable list or manifest only shrinks what is deleted.
-    let lists: Vec<Option<_>> = futures::stream::iter(owned(&expired))
+    // One decoded list at a time: with fast_append every list names every manifest.
+    let mut lists = futures::stream::iter(owned(&expired))
         .map(|s| async move {
             match before.manifest_list_reader(&s).load().await {
                 Ok(l) => Some(l),
@@ -93,18 +94,19 @@ pub async fn clean(
                 }
             }
         })
-        .buffer_unordered(READ_CONCURRENCY)
-        .collect()
-        .await;
+        .buffer_unordered(READ_CONCURRENCY);
     let mut seen = HashSet::new();
-    let manifests: Vec<_> = lists
-        .iter()
-        .flatten()
-        .flat_map(|l| l.entries())
-        .filter(|mf| !keep.manifests.contains(&mf.manifest_path))
-        .filter(|mf| seen.insert(mf.manifest_path.clone()))
-        .collect();
-    let data: Vec<Vec<String>> = futures::stream::iter(owned(&manifests))
+    let mut manifests = Vec::new();
+    while let Some(l) = lists.next().await {
+        manifests.extend(
+            l.iter()
+                .flat_map(|l| l.entries())
+                .filter(|mf| !keep.manifests.contains(&mf.manifest_path))
+                .filter(|mf| seen.insert(mf.manifest_path.clone()))
+                .cloned(),
+        );
+    }
+    let data: Vec<Vec<String>> = futures::stream::iter(manifests.clone())
         .map(|mf| async move {
             match before.manifest_reader().read(&mf).await {
                 Ok(m) => m
@@ -249,7 +251,7 @@ impl Reach {
         snapshots: impl IntoIterator<Item = &'a SnapshotRef>,
     ) -> Result<(), SinkError> {
         let snapshots: Vec<_> = snapshots.into_iter().collect();
-        let lists: Vec<_> = futures::stream::iter(owned(&snapshots))
+        let mut lists = futures::stream::iter(owned(&snapshots))
             .map(|s| async move {
                 table.manifest_list_reader(&s).load().await.map_err(|e| {
                     SinkError::Storage(format!(
@@ -258,18 +260,20 @@ impl Reach {
                     ))
                 })
             })
-            .buffer_unordered(READ_CONCURRENCY)
-            .try_collect()
-            .await?;
+            .buffer_unordered(READ_CONCURRENCY);
+        let mut manifests = Vec::new();
+        while let Some(l) = lists.try_next().await? {
+            manifests.extend(
+                l.entries()
+                    .iter()
+                    .filter(|mf| self.manifests.insert(mf.manifest_path.clone()))
+                    .cloned(),
+            );
+        }
         self.lists
             .extend(snapshots.iter().map(|s| s.manifest_list().to_string()));
 
-        let manifests: Vec<_> = lists
-            .iter()
-            .flat_map(|l| l.entries())
-            .filter(|mf| self.manifests.insert(mf.manifest_path.clone()))
-            .collect();
-        let mut entries = futures::stream::iter(owned(&manifests))
+        let mut entries = futures::stream::iter(manifests)
             .map(|mf| async move {
                 table.manifest_reader().read(&mf).await.map_err(|e| {
                     SinkError::Storage(format!("reachability: manifest {}: {e}", mf.manifest_path))
@@ -289,7 +293,7 @@ impl Reach {
 }
 
 /// `s3a`/`s3n` are `s3`; `file:`, `file://localhost` and a bare path are the same file.
-fn normalize(path: &str) -> (String, String, String) {
+pub(crate) fn normalize(path: &str) -> (String, String, String) {
     let (scheme, host, path) = split(path);
     let mut collapsed = String::with_capacity(path.len());
     for c in path.chars() {

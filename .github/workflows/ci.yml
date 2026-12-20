@@ -157,6 +157,10 @@ jobs:
       - name: Iceberg table matches docs/data-storage-and-models.md
         run: cargo test --no-default-features --features "$SINK_FEATURES" --test iceberg the_iceberg_table_matches -- --nocapture
 
+      # Its counting allocator cannot coexist with jemalloc's, so SINK_FEATURES minus jemalloc.
+      - name: expiry cleanup memory grows linearly with snapshots
+        run: cargo test --no-default-features --features profile,read,dashboard,grpc --test iceberg_cleanup_memory -- --nocapture
+
   read-duckdb:
     name: read path · duckdb
     needs: changes
