@@ -364,7 +364,18 @@ impl Workers {
 }
 
 impl Workers {
+    pub fn commit_health(&self) -> Option<Arc<crate::writer::iceberg::health::CommitHealth>> {
+        self.inner.shared.table_writer.commit_health()
+    }
+
     pub async fn write_spans(&self, spans: Vec<Span>, request: SpanWrite) -> Result<(), SinkError> {
+        // Before routing, so a refused request leaves no file or marker behind.
+        if let Some(health) = self.commit_health() {
+            health.admit().map_err(|r| SinkError::Unpublished {
+                failures: r.failures,
+                retry_after_secs: r.retry_after_secs,
+            })?;
+        }
         let writer = self.clone();
         let routing = self.inner.routing.clone().read_owned().await;
         tokio::spawn(async move {

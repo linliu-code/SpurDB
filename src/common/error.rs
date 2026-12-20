@@ -12,4 +12,9 @@ pub enum SinkError {
     Storage(String),
     #[error("overloaded: {buffered} bytes buffered, limit {limit}")]
     Overloaded { buffered: usize, limit: usize },
+    #[error("refusing writes: {failures} consecutive Iceberg commits failed; retry after {retry_after_secs}s")]
+    Unpublished {
+        failures: u32,
+        retry_after_secs: u64,
+    },
 }

@@ -7,6 +7,7 @@ use crate::common::config::IcebergConfig;
 use crate::common::error::SinkError;
 use crate::writer::committer::Committer;
 use crate::writer::iceberg::committer::{IcebergCommitRequest, IcebergCommitter};
+use crate::writer::iceberg::health::CommitHealth;
 use crate::writer::iceberg::markers::{Claim, MarkerStore};
 use crate::writer::local_storage::LocalStorage;
 use crate::writer::object_storage::ObjectStorage;
@@ -40,15 +41,12 @@ pub struct IcebergWriter {
     >,
     storage: Option<Arc<dyn StorageWriter>>,
     uploads: Arc<UploadLimiter>,
+    health: Arc<CommitHealth>,
 }
 
 impl IcebergWriter {
     pub async fn from_config(cfg: &IcebergConfig) -> Result<Self, SinkError> {
-        Ok(Self {
-            committer: Arc::new(IcebergCommitter::from_config(cfg).await?),
-            storage: None,
-            uploads: Arc::new(UploadLimiter::default()),
-        })
+        Ok(Self::new(IcebergCommitter::from_config(cfg).await?))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -56,11 +54,18 @@ impl IcebergWriter {
         cfg: &IcebergConfig,
         catalog: Arc<dyn Catalog>,
     ) -> Result<Self, SinkError> {
-        Ok(Self {
-            committer: Arc::new(IcebergCommitter::with_catalog(cfg, catalog).await?),
+        Ok(Self::new(
+            IcebergCommitter::with_catalog(cfg, catalog).await?,
+        ))
+    }
+
+    fn new(committer: IcebergCommitter) -> Self {
+        Self {
+            health: committer.commit_health(),
+            committer: Arc::new(committer),
             storage: None,
             uploads: Arc::new(UploadLimiter::default()),
-        })
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -171,6 +176,10 @@ impl IcebergWriter {
 
 #[async_trait::async_trait]
 impl TableWriter for IcebergWriter {
+    fn commit_health(&self) -> Option<Arc<CommitHealth>> {
+        Some(self.health.clone())
+    }
+
     fn encode(&self, input: EncodeInput<'_>) -> Result<EncodedFile, SinkError> {
         Self::encode_file(self.committer.table(), input)
             .map(|file| EncodedFile::Iceberg(Box::new(file)))

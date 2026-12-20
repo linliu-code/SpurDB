@@ -52,7 +52,7 @@ spurdb help
 
 | Variable | Default | Listener |
 |---|---|---|
-| `SPURDB_WRITER_HOST` | `0.0.0.0:4318` | OTLP/HTTP writes at `/v1/traces`, plus `/health` and `/metrics` |
+| `SPURDB_WRITER_HOST` | `0.0.0.0:4318` | OTLP/HTTP writes at `/v1/traces`, plus `/health`, `/ready` and `/metrics` |
 | `SPURDB_GRPC_ADDR` | `0.0.0.0:4317` | OTLP/gRPC `TraceService/Export`. `off` disables it. Shares the HTTP worker pool, rate limit and admission budget |
 | `SPURDB_QUERY_HOST` | `0.0.0.0:8815` | Flight SQL (gRPC) |
 | `SPURDB_DASHBOARD_HOST` | `0.0.0.0:8080` | Dashboard and its `/api/*` |
@@ -111,11 +111,23 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_ICEBERG_CATALOG_URI` | SQLite file: `<storage-path>/catalog.db` for a local storage path, `./spurdb-catalog.db` for object storage | Endpoint for `rest` (required) or `glue`. With `sql`, a `sqlite://` URI that replaces the default file |
 | `SPURDB_ICEBERG_COMMIT_INTERVAL_MS` | `2000` | How often snapshots are published. `0` publishes after every flush and may reduce performance |
 | `SPURDB_ICEBERG_COMMIT_TIMEOUT_MS` | `30000` | Timeout for one snapshot commit attempt. Files of a failed attempt are retried or kept for recovery |
+| `SPURDB_ICEBERG_MAX_COMMIT_FAILURES` | `3` | Consecutive failed snapshot commits after which writes are refused. See below |
+| `SPURDB_ICEBERG_COMMIT_FAILURE_GRACE_MS` | `30000` | How long commits must have been failing, counted from the first failure, before writes are refused |
 | `SPURDB_ICEBERG_CATALOG_TIMEOUT_MS` | `15000` | Timeout for each catalog call |
 | `SPURDB_ICEBERG_RECOVERY_INTERVAL_MS` | `60000` | How often the writer commits files left unpublished, found through their markers. It also runs once at startup. `0` disables recovery |
 | `SPURDB_ICEBERG_RECOVERY_MIN_AGE_MS` | the larger of `60000` and 3 × the commit interval | Age a marker must reach before recovery acts on it, so a commit in progress is left alone |
 | `SPURDB_ICEBERG_EXPIRE_INTERVAL_MS` | `900000` | How often the writer expires snapshots and deletes the files only they referenced. `off` disables expiry |
 | `SPURDB_ICEBERG_EXPIRE_OLDER_THAN_MS` | `86400000` | Snapshots older than this expire. The newest 10 are always kept |
+
+When the catalog keeps rejecting commits, an ack would promise data that queries never see. After `SPURDB_ICEBERG_MAX_COMMIT_FAILURES` commits in a row have failed over at least `SPURDB_ICEBERG_COMMIT_FAILURE_GRACE_MS`, the writer refuses new writes with `503` and `Retry-After` over HTTP, and `UNAVAILABLE` with a retry delay over gRPC, so OTLP exporters keep the spans and retry. Nothing is written for a refused request. After a cooldown (the commit interval, at least 1s, doubling while commits keep failing, at most 60s) the writer admits one write, and its commit decides: a success, or recovery publishing leftover files, resumes normal service. Writes acked before the refusal stay durable. Recovery publishes files whose commit was rejected outright; files whose commit outcome was unknown (a timeout or an unexpected catalog error) are published after the writer restarts.
+
+`GET /ready` on the writer answers `503` from the time writes are first refused until a commit succeeds again, and `200` otherwise. An idle writer stays at `503` until a write or a recovery pass commits. It is for monitoring. Keep Kubernetes probes on `/health`: a readiness probe on `/ready` would take the query service out of the Service in a combined pod, and turn the retryable `503` into connection errors for senders.
+
+| Metric | Meaning |
+|---|---|
+| `spurdb_iceberg_commit_failures_consecutive` | Snapshot commits that failed since the last successful one |
+| `spurdb_iceberg_seconds_since_last_commit` | Seconds since the last successful snapshot commit, or since the writer started. It also grows while no spans arrive, so alert on it together with the failures gauge |
+| `spurdb_exports_total{outcome="unpublished"}` | Write requests refused because commits were failing |
 
 ## Writer
 

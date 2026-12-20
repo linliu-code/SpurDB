@@ -112,6 +112,10 @@ pub struct IcebergConfig {
     pub catalog_timeout: std::time::Duration,
     /// `SPURDB_ICEBERG_COMMIT_TIMEOUT_MS`: bound on each snapshot commit attempt.
     pub commit_timeout: std::time::Duration,
+    /// `SPURDB_ICEBERG_MAX_COMMIT_FAILURES`: consecutive failed commits before writes are refused.
+    pub max_commit_failures: u32,
+    /// `SPURDB_ICEBERG_COMMIT_FAILURE_GRACE_MS`: how long commits must have been failing first.
+    pub commit_failure_grace: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,6 +601,11 @@ fn iceberg_config(location: &TableLocation) -> Result<Option<IcebergConfig>, Con
             "SPURDB_ICEBERG_COMMIT_TIMEOUT_MS",
             30_000u64,
         )?),
+        max_commit_failures: parse("SPURDB_ICEBERG_MAX_COMMIT_FAILURES", 3u32)?,
+        commit_failure_grace: std::time::Duration::from_millis(parse(
+            "SPURDB_ICEBERG_COMMIT_FAILURE_GRACE_MS",
+            30_000u64,
+        )?),
     }))
 }
 
@@ -1036,6 +1045,8 @@ mod tests {
             "SPURDB_ICEBERG_RECOVERY_MIN_AGE_MS",
             "SPURDB_ICEBERG_CATALOG_TIMEOUT_MS",
             "SPURDB_ICEBERG_COMMIT_TIMEOUT_MS",
+            "SPURDB_ICEBERG_MAX_COMMIT_FAILURES",
+            "SPURDB_ICEBERG_COMMIT_FAILURE_GRACE_MS",
             "SPURDB_WRITER_BATCH_TIMEOUT_MS",
             "SPURDB_BATCH_MAX_BYTES",
             "SPURDB_TRACE_TABLE_COMPRESSION",

@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1development/profiles", post(unsupported_signal))
         .route("/v1/profiles", post(unsupported_signal))
         .route("/health", get(|| async { StatusCode::OK }))
+        .route("/ready", get(ready))
         .route("/metrics", get(render_metrics))
         .route("/debug/pprof", get(pprof_flamegraph))
         .with_state(state)
@@ -229,6 +230,11 @@ pub(crate) enum WriteError {
     Overloaded {
         in_flight: usize,
     },
+    /// Iceberg commits keep failing, so an ack would promise data nobody can read.
+    Unpublished {
+        failures: u32,
+        retry_after_secs: u64,
+    },
     Malformed(String),
     /// The body stream failed mid-read; not the client's payload, so retryable.
     BodyAborted(String),
@@ -242,6 +248,7 @@ impl WriteError {
             WriteError::UnsupportedMediaType(_) => Outcome::UnsupportedMediaType,
             WriteError::PayloadTooLarge { .. } => Outcome::TooLarge,
             WriteError::Overloaded { .. } => Outcome::Overloaded,
+            WriteError::Unpublished { .. } => Outcome::Unpublished,
             WriteError::Malformed(_) => Outcome::Malformed,
             WriteError::BodyAborted(_) => Outcome::Aborted,
             WriteError::Internal(_) => Outcome::SinkError,
@@ -268,6 +275,18 @@ impl IntoResponse for WriteError {
             )
                 .into_response();
         }
+        if let WriteError::Unpublished {
+            failures,
+            retry_after_secs,
+        } = self
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", retry_after_secs.to_string())],
+                unpublished_message(failures, retry_after_secs),
+            )
+                .into_response();
+        }
 
         let (status, message) = match self {
             WriteError::UnsupportedMediaType(ct) => (
@@ -286,10 +305,18 @@ impl IntoResponse for WriteError {
             WriteError::BodyAborted(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             // 503, not 500: OTLP exporters retry a 5xx.
             WriteError::Internal(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
-            WriteError::RateLimited { .. } => unreachable!("handled above"),
+            WriteError::RateLimited { .. } | WriteError::Unpublished { .. } => {
+                unreachable!("handled above")
+            }
         };
         (status, message).into_response()
     }
+}
+
+pub(crate) fn unpublished_message(failures: u32, retry_after_secs: u64) -> String {
+    format!(
+        "refusing writes: the last {failures} Iceberg snapshot commits failed; retry after {retry_after_secs}s"
+    )
 }
 
 impl From<DecodeError> for WriteError {
@@ -527,6 +554,20 @@ pub(crate) async fn submit_spans(
                 in_flight: buffered,
             }
         }
+        crate::writer::sink::SinkError::Unpublished {
+            failures,
+            retry_after_secs,
+        } => {
+            tracing::warn!(
+                failures,
+                retry_after_secs,
+                "refused: Iceberg commits failing"
+            );
+            WriteError::Unpublished {
+                failures,
+                retry_after_secs,
+            }
+        }
         other => {
             tracing::error!(error = %other, spans = span_count, "sink failed");
             WriteError::Internal(telemetry::redact(&other.to_string()).into_owned())
@@ -538,8 +579,30 @@ pub(crate) async fn submit_spans(
     Ok(())
 }
 
+/// 503 while writes are refused for failing commits. Not a probe: see docs/configurations.md.
+async fn ready(State(state): State<AppState>) -> Response {
+    match state.writer.commit_health() {
+        Some(h) if h.is_open() => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Iceberg commits failing: {} in a row, last success {}s ago",
+                h.consecutive_failures(),
+                h.since_last_commit().as_secs()
+            ),
+        )
+            .into_response(),
+        _ => StatusCode::OK.into_response(),
+    }
+}
+
 async fn render_metrics(State(state): State<AppState>) -> Response {
     telemetry::record_process_cpu();
+    if let Some(h) = state.writer.commit_health() {
+        telemetry::record_commit_health(
+            h.consecutive_failures(),
+            h.since_last_commit().as_secs_f64(),
+        );
+    }
     telemetry::record_buffered_records(state.writer.buffered_records());
     match &state.metrics {
         Some(handle) => (

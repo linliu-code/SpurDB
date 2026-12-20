@@ -34,6 +34,10 @@ pub struct IcebergCommitRequest {
 }
 
 impl IcebergCommitter {
+    pub fn commit_health(&self) -> Arc<crate::writer::iceberg::health::CommitHealth> {
+        self.context.tier.health.clone()
+    }
+
     pub async fn from_config(cfg: &IcebergConfig) -> Result<Self, SinkError> {
         Self::open(cfg.clone(), None).await
     }
@@ -72,6 +76,7 @@ impl IcebergCommitter {
                         tier: Arc::new(CommitTier {
                             gate: tokio::sync::Mutex::new(()), pending: std::sync::Mutex::new(Pending::default()),
                             interval: cfg.commit_interval, attempt_timeout: cfg.commit_timeout,
+                            health: Arc::new(crate::writer::iceberg::health::CommitHealth::new(cfg.max_commit_failures, cfg.commit_failure_grace, cfg.commit_interval)),
                         }),
                     })
                 }.await;
@@ -81,7 +86,9 @@ impl IcebergCommitter {
                 };
                 let recovery = cfg.catalog != crate::common::config::CatalogKind::Memory && cfg.recovery_interval.is_some();
                 if recovery {
-                    crate::writer::iceberg::markers::startup_pass(context.catalog.as_ref(), &context.ident, cfg.recovery_min_age, std::time::Duration::from_secs(30)).await;
+                    if let Some((adopted, _)) = crate::writer::iceberg::markers::startup_pass(context.catalog.as_ref(), &context.ident, cfg.recovery_min_age, std::time::Duration::from_secs(30)).await {
+                        if adopted > 0 { context.tier.health.record(true); }
+                    }
                     refresh_table(&context).await;
                 }
                 if ready.send(Ok(context.clone())).is_err() { return; }
@@ -102,9 +109,14 @@ impl IcebergCommitter {
                             ASYNC_COMMITS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         }
                         _ = recover.tick(), if recovery => {
-                            if let Err(error) = crate::writer::iceberg::markers::recover_once(context.catalog.as_ref(), &context.ident, cfg.recovery_min_age).await {
-                                tracing::warn!(%error, "scheduled marker recovery failed");
-                                crate::common::telemetry::record_maintenance_failure("marker_recover");
+                            match crate::writer::iceberg::markers::recover_once(context.catalog.as_ref(), &context.ident, cfg.recovery_min_age).await {
+                                // Adopting files is a successful commit against the same catalog.
+                                Ok((adopted, _)) if adopted > 0 => context.tier.health.record(true),
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "scheduled marker recovery failed");
+                                    crate::common::telemetry::record_maintenance_failure("marker_recover");
+                                }
                             }
                             refresh_table(&context).await;
                         }
@@ -209,6 +221,7 @@ pub(crate) struct CommitTier {
     pub(crate) pending: std::sync::Mutex<Pending>,
     pub(crate) interval: std::time::Duration,
     pub(crate) attempt_timeout: std::time::Duration,
+    pub(crate) health: Arc<crate::writer::iceberg::health::CommitHealth>,
 }
 
 #[cfg(test)]
@@ -348,9 +361,13 @@ async fn finish_commit(rest: CommitTail) -> Result<(), SinkError> {
             let mut p = tier.pending.lock().unwrap();
             (std::mem::take(&mut p.files), std::mem::take(&mut p.waiters))
         };
+        let attempted = !files.is_empty();
         let result = commit_files(&catalog, &ident, &table, &tier, files)
             .await
             .map_err(|e| e.to_string());
+        if attempted {
+            tier.health.record(result.is_ok());
+        }
         for w in waiters {
             let _ = w.send(result.clone());
         }
@@ -626,6 +643,11 @@ mod tests {
                     }),
                     interval: std::time::Duration::from_secs(60),
                     attempt_timeout: DEFAULT_COMMIT_TIMEOUT,
+                    health: Arc::new(crate::writer::iceberg::health::CommitHealth::new(
+                        3,
+                        std::time::Duration::from_secs(30),
+                        std::time::Duration::from_secs(60),
+                    )),
                 }),
                 outcome,
                 markers: vec![],

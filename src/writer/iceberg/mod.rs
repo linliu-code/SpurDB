@@ -5,6 +5,7 @@ pub mod committer;
 pub mod expire;
 pub mod expire_cleanup;
 pub mod fs;
+pub mod health;
 pub mod markers;
 pub mod metadata;
 pub mod table;

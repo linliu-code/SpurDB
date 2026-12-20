@@ -2214,6 +2214,8 @@ async fn the_sql_catalog_shares_commits_across_instances() {
         recovery_min_age: std::time::Duration::from_secs(60),
         catalog_timeout: std::time::Duration::from_secs(15),
         commit_timeout: std::time::Duration::from_secs(30),
+        max_commit_failures: 3,
+        commit_failure_grace: std::time::Duration::from_secs(30),
     };
     let mut writer = TestIcebergWriter::from_config(&cfg).await.expect("writer");
     writer
@@ -2702,6 +2704,8 @@ fn commit_config() -> spurdb::common::config::IcebergConfig {
         recovery_min_age: std::time::Duration::ZERO,
         catalog_timeout: std::time::Duration::from_secs(2),
         commit_timeout: std::time::Duration::from_secs(2),
+        max_commit_failures: 3,
+        commit_failure_grace: std::time::Duration::from_secs(30),
     }
 }
 

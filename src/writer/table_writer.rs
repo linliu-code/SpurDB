@@ -34,4 +34,10 @@ impl EncodedFile {
 pub trait TableWriter: Send + Sync {
     fn encode(&self, input: EncodeInput<'_>) -> Result<EncodedFile, SinkError>;
     async fn persist(&self, file: EncodedFile) -> Result<(), SinkError>;
+    /// `None` for writers whose acks do not depend on a later commit.
+    fn commit_health(
+        &self,
+    ) -> Option<std::sync::Arc<crate::writer::iceberg::health::CommitHealth>> {
+        None
+    }
 }

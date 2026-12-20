@@ -100,6 +100,14 @@ fn status(error: WriteError) -> Status {
             format!("overloaded: {in_flight} bytes already in flight; retry"),
             1,
         ),
+        WriteError::Unpublished {
+            failures,
+            retry_after_secs,
+        } => retryable(
+            Code::Unavailable,
+            crate::writer::endpoint::unpublished_message(failures, retry_after_secs),
+            retry_after_secs,
+        ),
         WriteError::Malformed(message) => Status::invalid_argument(message),
         WriteError::UnsupportedMediaType(content_type) => {
             Status::invalid_argument(format!("expected protobuf, got {content_type}"))
@@ -286,6 +294,18 @@ mod tests {
     }
 
     #[test]
+    fn failing_commits_answer_unavailable_with_the_cooldown_as_retry_hint() {
+        let status = status(WriteError::Unpublished {
+            failures: 3,
+            retry_after_secs: 4,
+        });
+        assert_eq!(status.code(), Code::Unavailable);
+        let rpc = RpcStatus::decode(status.details()).unwrap();
+        let info = RetryInfo::decode(rpc.details[0].value.as_slice()).unwrap();
+        assert_eq!(info.retry_delay.unwrap().seconds, 4);
+    }
+
+    #[test]
     fn standard_codes_match_the_failure_kind() {
         for (error, code) in [
             (
@@ -301,6 +321,13 @@ mod tests {
                 Code::Unavailable,
             ),
             (WriteError::Overloaded { in_flight: 9 }, Code::Unavailable),
+            (
+                WriteError::Unpublished {
+                    failures: 3,
+                    retry_after_secs: 4,
+                },
+                Code::Unavailable,
+            ),
         ] {
             assert_eq!(status(error).code(), code);
         }

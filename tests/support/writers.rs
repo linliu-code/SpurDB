@@ -152,6 +152,8 @@ impl TestIcebergWriter {
             commit_interval,
             catalog_timeout: Duration::from_secs(2),
             commit_timeout: Duration::from_secs(2),
+            max_commit_failures: 3,
+            commit_failure_grace: Duration::from_secs(30),
             recovery_interval: None,
             recovery_min_age: Duration::ZERO,
             expire_interval: None,

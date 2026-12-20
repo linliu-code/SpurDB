@@ -80,6 +80,8 @@ async fn snapshots_prune_partitions_pin_old_queries_and_survive_refresh_failure(
         recovery_min_age: Duration::ZERO,
         catalog_timeout: Duration::from_secs(2),
         commit_timeout: Duration::from_secs(2),
+        max_commit_failures: 3,
+        commit_failure_grace: Duration::from_secs(30),
     };
     let writer = Arc::new(
         IcebergWriter::with_catalog(&cfg, catalog.clone())

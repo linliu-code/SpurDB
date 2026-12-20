@@ -41,6 +41,8 @@ fn config(tag: &str) -> IcebergConfig {
         recovery_min_age: Duration::ZERO,
         catalog_timeout: Duration::from_secs(2),
         commit_timeout: Duration::from_secs(2),
+        max_commit_failures: 3,
+        commit_failure_grace: Duration::from_secs(30),
     }
 }
 fn worker_config() -> WorkerConfig {
@@ -110,6 +112,8 @@ struct RecordingCatalog {
     threads: Arc<Mutex<Vec<String>>>,
     started: Arc<tokio::sync::Notify>,
     allow: Arc<tokio::sync::Semaphore>,
+    reject: Arc<Mutex<Option<iceberg::ErrorKind>>>,
+    rejected: Arc<std::sync::atomic::AtomicUsize>,
 }
 #[async_trait::async_trait]
 impl iceberg::Catalog for RecordingCatalog {
@@ -125,6 +129,15 @@ impl iceberg::Catalog for RecordingCatalog {
         );
         self.started.notify_one();
         let _permit = self.allow.acquire().await.unwrap();
+        let reject = *self.reject.lock().unwrap();
+        if let Some(kind) = reject {
+            self.rejected
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(iceberg::Error::new(
+                kind,
+                "Conversion from Timestamptz is not supported",
+            ));
+        }
         self.inner.update_table(commit).await
     }
     async fn list_namespaces(
@@ -244,6 +257,8 @@ async fn encoding_stays_on_workers_and_snapshot_commits_use_the_dedicated_thread
         threads: threads.clone(),
         started: started.clone(),
         allow: allow.clone(),
+        reject: Arc::default(),
+        rejected: Arc::default(),
     });
     let writer = Arc::new(IcebergWriter::with_catalog(&cfg, catalog).await.unwrap());
     let encoding = Arc::new(Mutex::new(Vec::new()));
@@ -399,6 +414,8 @@ async fn recovery_adopts_a_durable_file_lost_before_committer_handoff_without_du
         threads: threads.clone(),
         started: Arc::new(tokio::sync::Notify::new()),
         allow: Arc::new(tokio::sync::Semaphore::new(1)),
+        reject: Arc::default(),
+        rejected: Arc::default(),
     });
     let mut restart = cfg.clone();
     restart.catalog = CatalogKind::Sql;
@@ -602,6 +619,8 @@ async fn cloud_markers_and_data_share_upload_slots_but_snapshot_commits_do_not()
             threads: Arc::new(Mutex::new(vec![])),
             started: started.clone(),
             allow: allow.clone(),
+            reject: Arc::default(),
+            rejected: Arc::default(),
         });
         let uploads = Arc::new(UploadLimiter::new(1).unwrap());
         let held = uploads.acquire().await.unwrap();
@@ -709,4 +728,152 @@ async fn a_long_storage_path_still_writes_publishes_and_clears_its_marker() {
     .await
     .expect("the marker of a published file must be deleted");
     workers.drain().await.unwrap();
+}
+
+fn http_write(id: usize) -> axum::http::Request<axum::body::Body> {
+    let body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"00000000000000000000000000000001","spanId":"{:016x}","name":"http","startTimeUnixNano":"1770757802596000000"}}]}}]}}]}}"#,
+        id + 1
+    );
+    axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/traces")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+async fn gauge(app: &axum::Router, name: &str) -> f64 {
+    use tower::ServiceExt;
+    let request = axum::http::Request::get("/metrics")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let prefix = format!("{name} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("{name} absent:\n{text}"))
+        .parse()
+        .unwrap()
+}
+
+async fn get_status(app: &axum::Router, path: &str) -> axum::http::StatusCode {
+    use tower::ServiceExt;
+    let request = axum::http::Request::get(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+/// `install_recorder()` works only once per process.
+fn metrics_handle() -> &'static metrics_exporter_prometheus::PrometheusHandle {
+    use std::sync::OnceLock;
+    static H: OnceLock<metrics_exporter_prometheus::PrometheusHandle> = OnceLock::new();
+    H.get_or_init(|| spurdb::common::telemetry::init_metrics().expect("recorder installs once"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_are_refused_while_commits_keep_failing_and_resume_after() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+    let mut cfg = config("refuse");
+    cfg.commit_failure_grace = Duration::from_millis(300);
+    let real = spurdb::common::catalog::memory_catalog(&cfg.warehouse)
+        .await
+        .unwrap();
+    let reject = Arc::new(Mutex::new(Some(iceberg::ErrorKind::FeatureUnsupported)));
+    let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let catalog = Arc::new(RecordingCatalog {
+        inner: real,
+        threads: Arc::default(),
+        started: Arc::new(tokio::sync::Notify::new()),
+        allow: Arc::new(tokio::sync::Semaphore::new(100_000)),
+        reject: reject.clone(),
+        rejected: rejected.clone(),
+    });
+    let writer = Arc::new(IcebergWriter::with_catalog(&cfg, catalog).await.unwrap());
+    let workers = Workers::with_table_writer(writer.clone(), worker_config()).unwrap();
+    let app = spurdb::writer::endpoint::router(spurdb::writer::endpoint::AppState {
+        writer: workers,
+        max_body_bytes: Some(1 << 20),
+        metrics: Some(metrics_handle().clone()),
+        rate_limiter: Arc::new(spurdb::writer::rate_limiter::RateLimiter::new(
+            spurdb::writer::rate_limiter::RateLimitConfig::default(),
+        )),
+        admission: None,
+    });
+
+    let mut acked = 0;
+    let mut id = 0;
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            id += 1;
+            let response = app.clone().oneshot(http_write(id)).await.unwrap();
+            if response.status() == StatusCode::OK {
+                acked += 1;
+            } else {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("writes kept getting 200 while every commit was rejected");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after: u64 = refused.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+    assert!(
+        acked >= 1,
+        "the first writes are acked before the breaker opens"
+    );
+    assert!(rejected.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    assert_eq!(
+        get_status(&app, "/ready").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get_status(&app, "/health").await, StatusCode::OK);
+    assert!(gauge(&app, "spurdb_iceberg_commit_failures_consecutive").await >= 3.0);
+    assert!(gauge(&app, "spurdb_iceberg_seconds_since_last_commit").await >= 0.3);
+    let markers = spurdb::writer::iceberg::markers::scan(
+        writer.table().file_io(),
+        writer.table().metadata().location(),
+    )
+    .await
+    .unwrap()
+    .len();
+    assert_eq!(markers, acked, "a refused write leaves no file behind");
+
+    *reject.lock().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            id += 1;
+            let ok = app.clone().oneshot(http_write(id)).await.unwrap().status() == StatusCode::OK;
+            if ok && get_status(&app, "/ready").await == StatusCode::OK {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("writes were still refused after the catalog accepted commits");
+    assert_eq!(
+        gauge(&app, "spurdb_iceberg_commit_failures_consecutive").await,
+        0.0
+    );
+    assert!(writer
+        .catalog()
+        .load_table(writer.ident())
+        .await
+        .unwrap()
+        .metadata()
+        .current_snapshot()
+        .is_some());
 }

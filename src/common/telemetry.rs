@@ -33,6 +33,8 @@ pub mod names {
     pub const MAINTENANCE_FILES_DELETED: &str = "spurdb_iceberg_files_deleted_total";
     pub const MAINTENANCE_SECONDS: &str = "spurdb_iceberg_maintenance_duration_seconds";
     pub const MAINTENANCE_FAILURES: &str = "spurdb_iceberg_maintenance_failures_total";
+    pub const COMMIT_FAILURES_CONSECUTIVE: &str = "spurdb_iceberg_commit_failures_consecutive";
+    pub const SECONDS_SINCE_LAST_COMMIT: &str = "spurdb_iceberg_seconds_since_last_commit";
 
     pub const READ_QUERIES: &str = "spurdb_read_queries_total";
     pub const READ_QUERY_SECONDS: &str = "spurdb_read_query_seconds";
@@ -68,6 +70,8 @@ pub enum Outcome {
     RateLimited,
     /// Shed on process-wide in-flight bytes.
     Overloaded,
+    /// Refused while Iceberg commits keep failing.
+    Unpublished,
     /// The body stream failed mid-read, e.g. a dropped connection.
     Aborted,
     SinkError,
@@ -82,6 +86,7 @@ impl Outcome {
             Outcome::TooLarge => "too_large",
             Outcome::RateLimited => "rate_limited",
             Outcome::Overloaded => "overloaded",
+            Outcome::Unpublished => "unpublished",
             Outcome::Aborted => "aborted",
             Outcome::SinkError => "sink_error",
         }
@@ -186,6 +191,11 @@ pub fn record_expiry(seconds: f64, expired: usize, files: usize) {
     metrics::counter!(names::EXPIRED_SNAPSHOTS).increment(expired as u64);
     metrics::counter!(names::MAINTENANCE_FILES_DELETED, "op" => "expire").increment(files as u64);
     metrics::histogram!(names::MAINTENANCE_SECONDS, "op" => "expire").record(seconds);
+}
+
+pub fn record_commit_health(consecutive_failures: u32, since_last_commit: f64) {
+    metrics::gauge!(names::COMMIT_FAILURES_CONSECUTIVE).set(consecutive_failures as f64);
+    metrics::gauge!(names::SECONDS_SINCE_LAST_COMMIT).set(since_last_commit);
 }
 
 pub fn record_maintenance_failure(op: &'static str) {
@@ -296,6 +306,15 @@ pub fn init_metrics() -> Result<PrometheusHandle, Box<dyn std::error::Error + Se
     describe_counter!(
         names::MAINTENANCE_FAILURES,
         "Maintenance passes that failed, by op"
+    );
+    describe_gauge!(
+        names::COMMIT_FAILURES_CONSECUTIVE,
+        "Snapshot commits that failed since the last successful one"
+    );
+    describe_gauge!(
+        names::SECONDS_SINCE_LAST_COMMIT,
+        Unit::Seconds,
+        "Seconds since the last successful snapshot commit, or since the writer started"
     );
     describe_counter!(names::READ_QUERIES, "Read calls, by kind and outcome");
     describe_histogram!(
@@ -618,6 +637,7 @@ mod tests {
             Outcome::TooLarge,
             Outcome::RateLimited,
             Outcome::Overloaded,
+            Outcome::Unpublished,
             Outcome::Aborted,
             Outcome::SinkError,
         ];
@@ -631,6 +651,7 @@ mod tests {
                 "too_large",
                 "rate_limited",
                 "overloaded",
+                "unpublished",
                 "aborted",
                 "sink_error"
             ]
