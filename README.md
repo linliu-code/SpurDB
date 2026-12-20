@@ -57,14 +57,14 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed, d
 cargo binstall spurdb
 ```
 
-**2. Start the server** in the background. It accepts OpenTelemetry traces on port `4318`, serves SQL on port `8815` and the UI on port `8080`, and stores traces as an Iceberg table under `./spurdb-data`. The `sleep` gives it a few seconds to start listening before the next step:
+**2. Start the server** in the background. It accepts OpenTelemetry traces on port `4318`, serves SQL on port `8815` and the UI on port `8080`, and stores traces as an Iceberg table under `./spurdb-data`. `SPURDB_ICEBERG_COMMIT_INTERVAL_MS=2000` makes new traces queryable within two seconds instead of the default one minute. The `sleep` gives it a few seconds to start listening before the next step:
 
 ```bash
-spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+SPURDB_ICEBERG_COMMIT_INTERVAL_MS=2000 spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
 sleep 5
 ```
 
-**3. Load 100 sample agent traces.** The traces are queryable about three seconds after the command exits, so the `sleep` waits for them before the next step:
+**3. Load 100 sample agent traces.** With the two-second interval from step 2, the traces are queryable about three seconds after the command exits, so the `sleep` waits for them before the next step:
 
 ```bash
 spurdb load-sample-traces
@@ -158,7 +158,7 @@ Set `SPURDB_GRPC_ADDR=off` to serve HTTP only.
 
 ### Load sample traces
 
-`spurdb load-sample-traces` sends 100 synthetic agent traces (994 spans) to a running server at `http://127.0.0.1:4318`, and exits. The traces are queryable about three seconds later.
+`spurdb load-sample-traces` sends 100 synthetic agent traces (994 spans) to a running server at `http://127.0.0.1:4318`, and exits. The traces become queryable at the next commit: within a minute by default, or within the [commit interval](https://github.com/onehouseinc/SpurDB/blob/main/docs/configurations.md) you set.
 
 ```bash
 spurdb load-sample-traces

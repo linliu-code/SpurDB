@@ -32,7 +32,7 @@ spec:
         runAsUser: 10001
         fsGroup: 10001
       # SIGTERM drains and flushes buffered spans before exit.
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 90
       containers:
         - name: spurdb-writer
           # Build from this repo: docker build --target runtime -t spurdb .

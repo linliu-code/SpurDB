@@ -109,7 +109,7 @@ A write request returns `200` after its data files and recovery markers are dura
 |---|---|---|
 | `SPURDB_ICEBERG_CATALOG` | `sql` | Catalog type: `sql` (SQLite), `rest` or `glue`. `memory` is writer-only, not durable, and meant for tests |
 | `SPURDB_ICEBERG_CATALOG_URI` | SQLite file: `<storage-path>/catalog.db` for a local storage path, `./spurdb-catalog.db` for object storage | Endpoint for `rest` (required) or `glue`. With `sql`, a `sqlite://` URI that replaces the default file |
-| `SPURDB_ICEBERG_COMMIT_INTERVAL_MS` | `2000` | How often snapshots are published. `0` publishes after every flush and may reduce performance |
+| `SPURDB_ICEBERG_COMMIT_INTERVAL_MS` | `60000` | How often snapshots are published, which is how long new traces can take to become queryable. Each commit adds a snapshot and a manifest that expiry has to read, so a shorter interval grows the table's metadata faster. It also sets the default recovery min age below and the shutdown drain budget (interval + 10 s). `0` publishes after every flush and may reduce performance |
 | `SPURDB_ICEBERG_COMMIT_TIMEOUT_MS` | `30000` | Timeout for one snapshot commit attempt. Files of a failed attempt are retried or kept for recovery |
 | `SPURDB_ICEBERG_CATALOG_TIMEOUT_MS` | `15000` | Timeout for each catalog call |
 | `SPURDB_ICEBERG_RECOVERY_INTERVAL_MS` | `60000` | How often the writer commits files left unpublished, found through their markers. It also runs once at startup. `0` disables recovery |

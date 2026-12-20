@@ -566,7 +566,7 @@ fn iceberg_config(location: &TableLocation) -> Result<Option<IcebergConfig>, Con
     // Not `parse`: zero is valid here.
     const INTERVAL: &str = "SPURDB_ICEBERG_COMMIT_INTERVAL_MS";
     let commit_interval = match std::env::var(INTERVAL).ok().as_deref().map(str::trim) {
-        None | Some("") => std::time::Duration::from_millis(2_000),
+        None | Some("") => std::time::Duration::from_millis(60_000),
         Some(raw) => {
             let ms: u64 = raw.parse().map_err(|_| ConfigError::Invalid {
                 var: INTERVAL,
@@ -1488,14 +1488,14 @@ mod tests {
                 assert_eq!(ice.warehouse, "s3://bucket/warehouse");
                 assert_eq!(
                     ice.commit_interval,
-                    std::time::Duration::from_millis(2_000),
-                    "default commit interval must be two seconds"
+                    std::time::Duration::from_millis(60_000),
+                    "default commit interval must be one minute"
                 );
                 assert_eq!(
                     ice.recovery_interval,
                     Some(std::time::Duration::from_secs(60))
                 );
-                assert_eq!(ice.recovery_min_age, std::time::Duration::from_secs(60));
+                assert_eq!(ice.recovery_min_age, std::time::Duration::from_secs(180));
             },
         );
     }
