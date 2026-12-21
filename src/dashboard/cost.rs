@@ -268,6 +268,8 @@ output_per_token = 5.0
             ("claude-mythos-5", (10.0e-6, 50.0e-6)),
             ("claude-fable-5-2[1m]", (8.0e-6, 40.0e-6)),
             ("claude-mythos-5-2[1m]", (8.0e-6, 40.0e-6)),
+            ("claude-fable-5-2@20270301", (8.0e-6, 40.0e-6)),
+            ("claude-mythos-5-2@20270301", (8.0e-6, 40.0e-6)),
             ("claude-fable-5-20270101", (10.0e-6, 50.0e-6)),
             ("claude-mythos-5-20270101", (10.0e-6, 50.0e-6)),
         ];

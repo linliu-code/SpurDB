@@ -641,6 +641,14 @@ async fn traces_sessions_and_users_filter_by_any_span_service() {
             want,
             "sessions service={svc}"
         );
+        if svc == "tools-api" {
+            let r = &v["rows"][0];
+            assert_eq!(
+                (r["traces"].clone(), r["service_count"].clone()),
+                (serde_json::json!(2), serde_json::json!(2)),
+                "a filtered session keeps its other spans"
+            );
+        }
         let v = list_ok(&http, &url, "/api/users", &[("service", svc)]).await;
         let users = match svc {
             "web-app" => vec!["u2"],
