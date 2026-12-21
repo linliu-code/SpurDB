@@ -70,6 +70,25 @@ describe("Traces", () => {
     expect(within(row2).getByText("prod")).toBeInTheDocument();
   });
 
+  it("shows each trace's service, and how many others a mixed trace has", async () => {
+    mockFetch((c) =>
+      c.url.pathname === "/api/traces"
+        ? {
+            body: {
+              range: RANGE,
+              rows: [traceRow("ta"), traceRow("tm", { service: "web-app", service_count: 2 }), traceRow("tn", { service: null, service_count: 0, user_id: "u" })],
+              next_cursor: null,
+            },
+          }
+        : undefined,
+    );
+    renderAt("/traces");
+    expect(within((await screen.findByText("trace ta")).closest("tr")!).getByText("claude-code")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Service" })).toBeInTheDocument();
+    expect(within(screen.getByText("trace tm").closest("tr")!).getByText("web-app +1")).toBeInTheDocument();
+    expect(within(screen.getByText("trace tn").closest("tr")!).getAllByText("—").length).toBeGreaterThan(0);
+  });
+
   it("shows a partly priced trace's cost as a lower bound", async () => {
     mockFetch((c) =>
       c.url.pathname === "/api/traces"
@@ -94,9 +113,10 @@ describe("Traces", () => {
 
   it("sends URL filters and shows the resolved range", async () => {
     const calls = api();
-    renderAt("/traces?name=chat&has_error=true&user_id=alice");
+    renderAt("/traces?name=chat&has_error=true&user_id=alice&service=claude-code");
     await screen.findByText("trace t1");
     const q = calls.find((c) => c.url.pathname === "/api/traces")!.url.searchParams;
+    expect(q.get("service")).toBe("claude-code");
     expect(q.get("name")).toBe("chat");
     expect(q.get("has_error")).toBe("true");
     expect(q.get("user_id")).toBe("alice");

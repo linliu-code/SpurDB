@@ -56,6 +56,21 @@ fn trace_attr(col: &str) -> String {
     format!("max(nullif({col}, ''))")
 }
 
+/// One service and how many there are: list functions are outside the read allowlist.
+fn services(prefix: &str) -> String {
+    format!(
+        "max(nullif({prefix}service_name, '')) AS service, count(DISTINCT nullif({prefix}service_name, '')) AS service_count"
+    )
+}
+
+/// Matches a trace or group with any span from `s`, not only the one `service` shows.
+fn service_hit(prefix: &str, s: &str) -> Result<String, UiError> {
+    Ok(format!(
+        "max(CASE WHEN {prefix}service_name = {} THEN 1 ELSE 0 END) = 1",
+        sql_string(s)?
+    ))
+}
+
 const TRACE_NAME: &str = "coalesce(a.trace_name, r.name)";
 
 /// One row per trace; start, tags and fallback name from its earliest root, else earliest span.
@@ -70,6 +85,13 @@ pub fn traces(f: &TraceFilter) -> Result<String, UiError> {
     if let Some(s) = &f.session_id {
         w.push(format!("a.session_id = {}", sql_string(s)?));
     }
+    let hit = match &f.service {
+        Some(s) => {
+            w.push("a.service_hit".into());
+            format!(", {} AS service_hit", service_hit("", s)?)
+        }
+        None => String::new(),
+    };
     if let Some(t) = &f.tag {
         w.push(format!("r.tags @> [{}]", sql_string(t)?));
     }
@@ -83,11 +105,11 @@ pub fn traces(f: &TraceFilter) -> Result<String, UiError> {
         "WITH agg AS (SELECT trace_id, count(*) AS spans, epoch_ms(max(end_time)) - epoch_ms(min(start_time)) AS duration_ms, \
          max(CASE observation_level WHEN 'ERROR' THEN 3 WHEN 'WARNING' THEN 2 WHEN 'DEFAULT' THEN 1 ELSE 0 END) AS level_rank, \
          sum(usage_total) AS usage_total, sum(cost_total) AS cost_total, \
-         {user} AS user_id, {session} AS session_id, {tname} AS trace_name FROM traces_latest WHERE {range} GROUP BY trace_id),\n\
+         {user} AS user_id, {session} AS session_id, {svc}, {tname} AS trace_name{hit} FROM traces_latest WHERE {range} GROUP BY trace_id),\n\
          pick AS (SELECT trace_id, start_time, name, tags, \
          row_number() OVER (PARTITION BY trace_id ORDER BY CASE WHEN {ROOT} THEN 1 ELSE 0 END DESC, start_time, span_id) AS rn \
          FROM traces_latest WHERE {range})\n\
-         SELECT r.trace_id, r.start_time, {TRACE_NAME} AS name, a.user_id, a.session_id, r.tags, \
+         SELECT r.trace_id, r.start_time, {TRACE_NAME} AS name, a.user_id, a.session_id, a.service, a.service_count, r.tags, \
          a.spans, a.duration_ms, a.level_rank, a.usage_total, a.cost_total\n\
          FROM pick r JOIN agg a ON a.trace_id = r.trace_id\n\
          WHERE {}\n\
@@ -96,6 +118,7 @@ pub fn traces(f: &TraceFilter) -> Result<String, UiError> {
         range = in_range("", &f.range),
         user = trace_attr("user_id"),
         session = trace_attr("session_id"),
+        svc = services(""),
         tname = trace_attr("trace_name"),
     ))
 }
@@ -194,6 +217,9 @@ fn groups(g: Group, f: &GroupFilter) -> Result<String, UiError> {
         }
         Group::Trace => unreachable!("traces are not a group list"),
     };
+    if let Some(s) = &f.service {
+        having.push(service_hit("w.", s)?);
+    }
     let outer = f
         .cursor
         .as_ref()
@@ -206,12 +232,12 @@ fn groups(g: Group, f: &GroupFilter) -> Result<String, UiError> {
     Ok(format!(
         "WITH {},\n\
          {td},\n\
-         g AS (SELECT t.gkey, count(DISTINCT w.trace_id) AS traces, {extra}\
+         g AS (SELECT t.gkey, count(DISTINCT w.trace_id) AS traces, {extra}{svc}, \
          min(w.start_time) AS first_seen, max(w.start_time) AS last_seen, \
          CAST(gd.dur AS BIGINT) AS duration_ms, \
          sum(w.usage_total) AS usage_total, sum(w.cost_total) AS cost_total \
          FROM traces_latest w JOIN tk t ON t.trace_id = w.trace_id JOIN gd ON gd.gkey = t.gkey{} GROUP BY t.gkey, gd.dur{})\n\
-         SELECT gkey AS {}, traces, {extra_col}first_seen, last_seen, duration_ms, usage_total, cost_total\n\
+         SELECT gkey AS {}, traces, {extra_col}service, service_count, first_seen, last_seen, duration_ms, usage_total, cost_total\n\
          FROM g{}\n\
          ORDER BY last_seen DESC, gkey DESC LIMIT {FETCH}",
         trace_keys(g, &f.range),
@@ -220,6 +246,7 @@ fn groups(g: Group, f: &GroupFilter) -> Result<String, UiError> {
         g.col(),
         clause("WHERE", &outer),
         td = trace_durations(&f.range, &keep),
+        svc = services("w."),
     ))
 }
 
@@ -437,9 +464,9 @@ mod tests {
 
     const RANGE: &str = "start_time >= TIMESTAMP '2026-09-28 12:00:00.000000' AND start_time < TIMESTAMP '2026-09-29 12:00:00.000000'";
     const W_RANGE: &str = "w.start_time >= TIMESTAMP '2026-09-28 12:00:00.000000' AND w.start_time < TIMESTAMP '2026-09-29 12:00:00.000000'";
-    const AGG: &str = "agg AS (SELECT trace_id, count(*) AS spans, epoch_ms(max(end_time)) - epoch_ms(min(start_time)) AS duration_ms, max(CASE observation_level WHEN 'ERROR' THEN 3 WHEN 'WARNING' THEN 2 WHEN 'DEFAULT' THEN 1 ELSE 0 END) AS level_rank, sum(usage_total) AS usage_total, sum(cost_total) AS cost_total, max(nullif(user_id, '')) AS user_id, max(nullif(session_id, '')) AS session_id, max(nullif(trace_name, '')) AS trace_name FROM traces_latest WHERE start_time >= TIMESTAMP '2026-09-28 12:00:00.000000' AND start_time < TIMESTAMP '2026-09-29 12:00:00.000000' GROUP BY trace_id)";
+    const AGG: &str = "agg AS (SELECT trace_id, count(*) AS spans, epoch_ms(max(end_time)) - epoch_ms(min(start_time)) AS duration_ms, max(CASE observation_level WHEN 'ERROR' THEN 3 WHEN 'WARNING' THEN 2 WHEN 'DEFAULT' THEN 1 ELSE 0 END) AS level_rank, sum(usage_total) AS usage_total, sum(cost_total) AS cost_total, max(nullif(user_id, '')) AS user_id, max(nullif(session_id, '')) AS session_id, max(nullif(service_name, '')) AS service, count(DISTINCT nullif(service_name, '')) AS service_count, max(nullif(trace_name, '')) AS trace_name FROM traces_latest WHERE start_time >= TIMESTAMP '2026-09-28 12:00:00.000000' AND start_time < TIMESTAMP '2026-09-29 12:00:00.000000' GROUP BY trace_id)";
     const PICK: &str = "pick AS (SELECT trace_id, start_time, name, tags, row_number() OVER (PARTITION BY trace_id ORDER BY CASE WHEN (parent_span_id IS NULL OR parent_span_id = '' OR parent_span_id = concat('t-', trace_id)) THEN 1 ELSE 0 END DESC, start_time, span_id) AS rn FROM traces_latest WHERE start_time >= TIMESTAMP '2026-09-28 12:00:00.000000' AND start_time < TIMESTAMP '2026-09-29 12:00:00.000000')";
-    const TRACE_SELECT: &str = "SELECT r.trace_id, r.start_time, coalesce(a.trace_name, r.name) AS name, a.user_id, a.session_id, r.tags, a.spans, a.duration_ms, a.level_rank, a.usage_total, a.cost_total\nFROM pick r JOIN agg a ON a.trace_id = r.trace_id";
+    const TRACE_SELECT: &str = "SELECT r.trace_id, r.start_time, coalesce(a.trace_name, r.name) AS name, a.user_id, a.session_id, a.service, a.service_count, r.tags, a.spans, a.duration_ms, a.level_rank, a.usage_total, a.cost_total\nFROM pick r JOIN agg a ON a.trace_id = r.trace_id";
     const TRACE_ORDER: &str = "ORDER BY r.start_time DESC, r.trace_id DESC LIMIT 51";
     const OBS_SELECT: &str = "SELECT trace_id, span_id, start_time, end_time, \"type\", name, provided_model_name AS model, observation_level AS level, epoch_ms(end_time) - epoch_ms(start_time) AS latency_ms, usage_input, usage_output, usage_total, cost_total\nFROM traces_latest";
     const OBS_ORDER: &str = "ORDER BY start_time DESC, trace_id DESC, span_id DESC LIMIT 51";
@@ -458,10 +485,10 @@ mod tests {
             "WITH tk AS (SELECT trace_id, max(nullif({col}, '')) AS gkey FROM traces_latest WHERE {RANGE} AND {col} IS NOT NULL AND {col} <> '' GROUP BY trace_id),\n\
              td AS (SELECT trace_id, epoch_ms(max(end_time)) - epoch_ms(min(start_time)) AS d FROM traces_latest WHERE {RANGE} AND trace_id IN (SELECT t.trace_id FROM tk t{keep}) GROUP BY trace_id),\n\
              gd AS (SELECT t.gkey, sum(td.d) AS dur FROM td JOIN tk t ON t.trace_id = td.trace_id GROUP BY t.gkey),\n\
-             g AS (SELECT t.gkey, count(DISTINCT w.trace_id) AS traces, {extra}min(w.start_time) AS first_seen, max(w.start_time) AS last_seen, \
+             g AS (SELECT t.gkey, count(DISTINCT w.trace_id) AS traces, {extra}max(nullif(w.service_name, '')) AS service, count(DISTINCT nullif(w.service_name, '')) AS service_count, min(w.start_time) AS first_seen, max(w.start_time) AS last_seen, \
              CAST(gd.dur AS BIGINT) AS duration_ms, sum(w.usage_total) AS usage_total, sum(w.cost_total) AS cost_total \
              FROM traces_latest w JOIN tk t ON t.trace_id = w.trace_id JOIN gd ON gd.gkey = t.gkey WHERE {W_RANGE}{w} GROUP BY t.gkey, gd.dur{having})\n\
-             SELECT gkey AS {col}, traces, {extra_col}first_seen, last_seen, duration_ms, usage_total, cost_total\n\
+             SELECT gkey AS {col}, traces, {extra_col}service, service_count, first_seen, last_seen, duration_ms, usage_total, cost_total\n\
              FROM g{outer}\n\
              ORDER BY last_seen DESC, gkey DESC LIMIT 51"
         )
@@ -473,6 +500,7 @@ mod tests {
             name: name.map(Into::into),
             user_id: all.then(|| "u'1".into()),
             session_id: all.then(|| "s1".into()),
+            service: all.then(|| "claude-code".into()),
             tag: all.then(|| "prod".into()),
             has_error: all,
             cursor,
@@ -489,6 +517,7 @@ mod tests {
             range: range(),
             text: all.then(|| "ab_".into()),
             user_id: all.then(|| "u1".into()),
+            service: all.then(|| "svc'1".into()),
             cursor,
         };
         let session_cursor = format!(" WHERE (last_seen, gkey) < ({CURSOR_TS}, 'k''1')");
@@ -502,8 +531,13 @@ mod tests {
                 "traces: all",
                 traces(&tf(Some("a%b"), true, None)).unwrap(),
                 format!(
-                    "WITH {AGG},\n{PICK}\n{TRACE_SELECT}\nWHERE r.rn = 1 AND lower(coalesce(a.trace_name, r.name)) LIKE lower('%a\\%b%') ESCAPE '\\' \
-                     AND a.user_id = 'u''1' AND a.session_id = 's1' AND r.tags @> ['prod'] AND a.level_rank = 3\n{TRACE_ORDER}"
+                    "WITH {},\n{PICK}\n{TRACE_SELECT}\nWHERE r.rn = 1 AND lower(coalesce(a.trace_name, r.name)) LIKE lower('%a\\%b%') ESCAPE '\\' \
+                     AND a.user_id = 'u''1' AND a.session_id = 's1' AND a.service_hit AND r.tags @> ['prod'] AND a.level_rank = 3\n{TRACE_ORDER}",
+                    AGG.replacen(
+                        " FROM traces_latest WHERE",
+                        ", max(CASE WHEN service_name = 'claude-code' THEN 1 ELSE 0 END) = 1 AS service_hit FROM traces_latest WHERE",
+                        1
+                    )
                 ),
             ),
             (
@@ -555,7 +589,7 @@ mod tests {
                     "",
                     "",
                     " AND lower(t.gkey) LIKE lower('%ab\\_%') ESCAPE '\\'",
-                    " HAVING max(CASE WHEN w.user_id = 'u1' THEN 1 ELSE 0 END) = 1",
+                    " HAVING max(CASE WHEN w.user_id = 'u1' THEN 1 ELSE 0 END) = 1 AND max(CASE WHEN w.service_name = 'svc''1' THEN 1 ELSE 0 END) = 1",
                     "",
                 ),
             ),
@@ -577,7 +611,7 @@ mod tests {
                     "count(DISTINCT nullif(w.session_id, '')) AS sessions, ",
                     "sessions, ",
                     " AND lower(t.gkey) LIKE lower('%ab\\_%') ESCAPE '\\' AND t.gkey = 'u1'",
-                    "",
+                    " HAVING max(CASE WHEN w.service_name = 'svc''1' THEN 1 ELSE 0 END) = 1",
                     "",
                 ),
             ),

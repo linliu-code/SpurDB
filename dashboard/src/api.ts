@@ -22,6 +22,8 @@ export interface TraceRow {
   name: string | null;
   user_id: string | null;
   session_id: string | null;
+  service: string | null;
+  service_count: number;
   tags: string[] | null;
   spans: number;
   duration_ms: number | null;
@@ -101,6 +103,7 @@ export interface TraceQuery {
   name?: string;
   user_id?: string;
   session_id?: string;
+  service?: string;
   tag?: string;
   has_error?: boolean;
   cursor?: string;
@@ -182,6 +185,8 @@ export interface ObservationQuery {
 
 interface GroupRow {
   traces: number;
+  service: string | null;
+  service_count: number;
   first_seen: string;
   last_seen: string;
   duration_ms: number | null;
@@ -206,6 +211,7 @@ export interface GroupQuery {
   to?: string;
   q?: string;
   user_id?: string;
+  service?: string;
   cursor?: string;
 }
 

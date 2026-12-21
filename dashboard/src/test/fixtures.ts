@@ -34,6 +34,8 @@ export function traceRow(id: string, over: Partial<TraceRow> = {}): TraceRow {
     name: `trace ${id}`,
     user_id: "alice",
     session_id: "s-1",
+    service: "claude-code",
+    service_count: 1,
     tags: ["prod"],
     spans: 3,
     duration_ms: 1500,
@@ -86,7 +88,7 @@ export function obsRow(trace: string, span: string, over: Partial<ObservationRow
   };
 }
 
-const group = { traces: 2, first_seen: at(0), last_seen: at(60_000), duration_ms: 60_000, usage_total: 30, cost_total: null, cost_estimated: false, cost_partial: false };
+const group = { traces: 2, service: "claude-code", service_count: 1, first_seen: at(0), last_seen: at(60_000), duration_ms: 60_000, usage_total: 30, cost_total: null, cost_estimated: false, cost_partial: false };
 
 export function sessionRow(id: string, over: Partial<SessionRow> = {}): SessionRow {
   return { session_id: id, ...group, ...over };

@@ -14,6 +14,12 @@ export function formatCost(cost: number | null, estimated: boolean, partial = fa
   return `${partial ? "≥ " : ""}${dollars(cost)}${estimated ? " est." : ""}`;
 }
 
+/** `count` is how many services the row has; the other `count - 1` are only counted. */
+export function formatService(service: string | null, count: number): string {
+  if (service === null) return "—";
+  return count > 1 ? `${service} +${count - 1}` : service;
+}
+
 export function formatDuration(ms: number | null): string {
   if (ms === null) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;

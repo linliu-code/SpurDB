@@ -82,6 +82,11 @@ impl Prices {
     /// `(input, output)` per token; the longest matching pattern wins.
     pub fn lookup(&self, model: &str) -> Option<(f64, f64)> {
         let model = model.to_ascii_lowercase();
+        self.best(&model)
+            .or_else(|| bedrock_base(&model).and_then(|m| self.best(m)))
+    }
+
+    fn best(&self, model: &str) -> Option<(f64, f64)> {
         self.entries
             .iter()
             .filter_map(|e| {
@@ -95,6 +100,15 @@ impl Prices {
             .max_by_key(|(len, _)| *len)
             .map(|(_, p)| p)
     }
+}
+
+/// A Bedrock id such as `us.anthropic.claude-opus-4-5-...` without its `[<region>.]anthropic.` prefix.
+fn bedrock_base(model: &str) -> Option<&str> {
+    const P: &str = "anthropic.";
+    model.strip_prefix(P).or_else(|| {
+        let (region, rest) = model.split_once('.')?;
+        (!region.is_empty()).then(|| rest.strip_prefix(P)).flatten()
+    })
 }
 
 /// One row: `(cost, estimated)`. A provided cost wins; an unknown model is `None`, never 0.
@@ -233,5 +247,72 @@ output_per_token = 5.0
         assert_eq!(p.lookup("claude-opus-5-5"), Some((4.0e-6, 20.0e-6)));
         assert_eq!(p.lookup("claude-opus-5"), Some((5.0e-6, 25.0e-6)));
         assert_eq!(p.lookup("gpt-4o-mini-2024-07-18"), Some((0.15e-6, 0.6e-6)));
+    }
+
+    // Prices from https://platform.claude.com/docs/en/about-claude/pricing, 2026-12-21.
+    #[test]
+    fn the_embedded_table_prices_claude_4_5_and_the_claude_5_family() {
+        let p = Prices::default();
+        let cases = [
+            ("claude-opus-4-5", (5.0e-6, 25.0e-6)),
+            ("claude-opus-4-5-20251101", (5.0e-6, 25.0e-6)),
+            ("claude-sonnet-4-5", (3.0e-6, 15.0e-6)),
+            ("claude-sonnet-4-5-20250929", (3.0e-6, 15.0e-6)),
+            ("claude-sonnet-5-5", (2.0e-6, 10.0e-6)),
+            ("claude-haiku-5-5", (0.1e-6, 0.5e-6)),
+            ("claude-fable-5-2", (8.0e-6, 40.0e-6)),
+            ("claude-mythos-5-2", (8.0e-6, 40.0e-6)),
+            ("claude-fable-5-1", (10.0e-6, 50.0e-6)),
+            ("claude-mythos-5-1", (10.0e-6, 50.0e-6)),
+            ("claude-fable-5", (10.0e-6, 50.0e-6)),
+            ("claude-mythos-5", (10.0e-6, 50.0e-6)),
+            ("claude-fable-5-2[1m]", (8.0e-6, 40.0e-6)),
+            ("claude-mythos-5-2[1m]", (8.0e-6, 40.0e-6)),
+            ("claude-fable-5-20270101", (10.0e-6, 50.0e-6)),
+            ("claude-mythos-5-20270101", (10.0e-6, 50.0e-6)),
+        ];
+        for (model, want) in cases {
+            assert_eq!(p.lookup(model), Some(want), "{model}");
+        }
+        assert_eq!(p.lookup("claude-haiku-9-0"), None);
+    }
+
+    #[test]
+    fn a_bedrock_id_prices_like_the_plain_id() {
+        let p = Prices::default();
+        for (bedrock, plain) in [
+            ("global.anthropic.claude-fable-5-2", "claude-fable-5-2"),
+            ("anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            (
+                "us.anthropic.claude-opus-4-5-20251101-v1:0",
+                "claude-opus-4-5",
+            ),
+            (
+                "anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "claude-sonnet-4-5",
+            ),
+        ] {
+            assert!(p.lookup(plain).is_some(), "{plain}");
+            assert_eq!(p.lookup(bedrock), p.lookup(plain), "{bedrock}");
+        }
+        for unpriced in [
+            "meta.llama3-70b-instruct-v1:0",
+            "xanthropic.claude-opus-5-5",
+            "eu.west.anthropic.claude-opus-5-5",
+        ] {
+            assert_eq!(p.lookup(unpriced), None, "{unpriced}");
+        }
+    }
+
+    #[test]
+    fn an_entry_for_the_raw_bedrock_id_wins() {
+        let p = Prices::parse(
+            "version = \"t\"\n\
+             [[model]]\nmatch = \"anthropic.claude-x*\"\ninput_per_token = 9.0\noutput_per_token = 9.0\n\
+             [[model]]\nmatch = \"claude-x*\"\ninput_per_token = 1.0\noutput_per_token = 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(p.lookup("anthropic.claude-x-1"), Some((9.0, 9.0)));
+        assert_eq!(p.lookup("us.anthropic.claude-x-1"), Some((1.0, 1.0)));
     }
 }

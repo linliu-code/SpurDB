@@ -548,6 +548,109 @@ async fn sessions_and_users_group() {
     assert_eq!(strs(&v, "user_id"), ["alice"]);
 }
 
+fn in_service(mut sp: Span, svc: &str) -> Span {
+    let mut r = spurdb::writer::otlp::Attrs::default();
+    r.insert("service.name".into(), s(svc));
+    sp.resource_attributes = Arc::new(r);
+    sp
+}
+
+/// `mix` has a child from a second service, which a filter on the root's service must still find.
+fn service_spans() -> Vec<Span> {
+    let root = |t: &str, start: u64, user: &str, sess: &str| {
+        span(
+            t,
+            "root",
+            "",
+            start,
+            vec![("user.id", s(user)), ("session.id", s(sess))],
+        )
+    };
+    vec![
+        in_service(root("cc", 0, "u1", "sess-x"), "claude-code"),
+        in_service(root("mix", 1, "u1", "sess-x"), "claude-code"),
+        in_service(span("mix", "tool", "root", 1, vec![]), "tools-api"),
+        in_service(root("web", 2, "u2", "sess-y"), "web-app"),
+        root("bare", 3, "u3", "sess-z"),
+    ]
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traces_sessions_and_users_filter_by_any_span_service() {
+    let read = serve_read_with("service", &service_spans()).await;
+    let (url, http) = stack_on(&read, |_| {}).await;
+
+    let v = list_ok(&http, &url, "/api/traces", &[]).await;
+    let by_id = |id: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["trace_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (
+            by_id("cc")["service"].clone(),
+            by_id("cc")["service_count"].clone()
+        ),
+        (serde_json::json!("claude-code"), serde_json::json!(1))
+    );
+    assert_eq!(by_id("mix")["service_count"], 2);
+    assert_eq!(
+        (
+            by_id("bare")["service"].clone(),
+            by_id("bare")["service_count"].clone()
+        ),
+        (serde_json::Value::Null, serde_json::json!(0))
+    );
+
+    for (svc, want) in [
+        ("claude-code", vec!["cc", "mix"]),
+        ("tools-api", vec!["mix"]),
+        ("web-app", vec!["web"]),
+        ("nope", vec![]),
+    ] {
+        let v = list_ok(&http, &url, "/api/traces", &[("service", svc)]).await;
+        assert_eq!(sorted(strs(&v, "trace_id")), want, "traces service={svc}");
+    }
+
+    let v = list_ok(&http, &url, "/api/sessions", &[]).await;
+    let x = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_id"] == "sess-x")
+        .unwrap();
+    assert_eq!(x["service_count"], 2, "{x}");
+    for (svc, want) in [
+        ("claude-code", vec!["sess-x"]),
+        ("tools-api", vec!["sess-x"]),
+        ("web-app", vec!["sess-y"]),
+        ("nope", vec![]),
+    ] {
+        let v = list_ok(&http, &url, "/api/sessions", &[("service", svc)]).await;
+        assert_eq!(
+            sorted(strs(&v, "session_id")),
+            want,
+            "sessions service={svc}"
+        );
+        let v = list_ok(&http, &url, "/api/users", &[("service", svc)]).await;
+        let users = match svc {
+            "web-app" => vec!["u2"],
+            "nope" => vec![],
+            _ => vec!["u1"],
+        };
+        assert_eq!(sorted(strs(&v, "user_id")), users, "users service={svc}");
+    }
+}
+
 fn long_key_spans() -> Vec<Span> {
     (0..60u64)
         .map(|i| {

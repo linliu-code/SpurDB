@@ -288,6 +288,7 @@ pub struct TraceFilter {
     pub name: Option<String>,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
+    pub service: Option<String>,
     pub tag: Option<String>,
     pub has_error: bool,
     pub cursor: Option<Cursor>,
@@ -308,6 +309,7 @@ pub struct GroupFilter {
     pub range: TimeRange,
     pub text: Option<String>,
     pub user_id: Option<String>,
+    pub service: Option<String>,
     pub cursor: Option<Cursor>,
 }
 
@@ -319,6 +321,7 @@ pub struct RawQuery {
     pub name: Option<String>,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
+    pub service: Option<String>,
     pub tag: Option<String>,
     pub has_error: Option<String>,
     pub r#type: Option<String>,
@@ -354,6 +357,7 @@ impl RawQuery {
             name: text(self.name.as_deref())?,
             user_id: text(self.user_id.as_deref())?,
             session_id: text(self.session_id.as_deref())?,
+            service: text(self.service.as_deref())?,
             tag: text(self.tag.as_deref())?,
             has_error: flag("has_error", self.has_error.as_deref())?,
             cursor,
@@ -382,6 +386,7 @@ impl RawQuery {
             range: self.range(now, cursor.as_ref())?,
             text: text(self.q.as_deref())?,
             user_id: text(self.user_id.as_deref())?,
+            service: text(self.service.as_deref())?,
             cursor,
         })
     }

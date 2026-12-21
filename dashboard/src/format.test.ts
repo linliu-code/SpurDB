@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { formatCost, formatDuration } from "./format";
+import { formatCost, formatDuration, formatService } from "./format";
 
 describe("formatCost", () => {
   it("null is a dash, never zero", () => {
@@ -19,6 +19,14 @@ describe("formatCost", () => {
     expect(formatCost(0.3, false, true)).toBe("≥ $0.300");
     expect(formatCost(2, true, true)).toBe("≥ $2.00 est.");
     expect(formatCost(null, false, true)).toBe("—");
+  });
+});
+
+describe("formatService", () => {
+  it("shows one service and how many others", () => {
+    expect(formatService(null, 0)).toBe("—");
+    expect(formatService("claude-code", 1)).toBe("claude-code");
+    expect(formatService("web-app", 3)).toBe("web-app +2");
   });
 });
 

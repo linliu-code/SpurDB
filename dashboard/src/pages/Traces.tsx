@@ -7,7 +7,7 @@ import type { FilterDef } from "../components/FilterChips";
 import { ListView } from "../components/ListView";
 import { cx } from "../components/cx";
 import { usePeek } from "../components/usePeek";
-import { formatCost, formatDuration, formatNumber } from "../format";
+import { formatCost, formatDuration, formatNumber, formatService } from "../format";
 import { formatLocal } from "../time";
 import { useList, type Fetch } from "../useList";
 import s from "./Pages.module.css";
@@ -16,6 +16,7 @@ const FILTERS: FilterDef[] = [
   { key: "name", label: "name contains", kind: "text" },
   { key: "user_id", label: "user", kind: "text" },
   { key: "session_id", label: "session", kind: "text" },
+  { key: "service", label: "service", kind: "text" },
   { key: "tag", label: "tag", kind: "text" },
   { key: "has_error", label: "has error", kind: "flag" },
 ];
@@ -24,6 +25,7 @@ const QUERY_KEYS = ["from", "to", ...FILTERS.map((f) => f.key)];
 const COLUMNS: Column<TraceRow>[] = [
   { key: "start", header: "Start", render: (r) => formatLocal(r.start_time) },
   { key: "name", header: "Name", render: (r) => r.name ?? "—" },
+  { key: "service", header: "Service", render: (r) => formatService(r.service, r.service_count) },
   { key: "user", header: "User", render: (r) => r.user_id ?? "—" },
   { key: "session", header: "Session", render: (r) => r.session_id ?? "—" },
   { key: "duration", header: "Duration", align: "right", render: (r) => formatDuration(r.duration_ms) },
@@ -50,6 +52,7 @@ const fetchTraces: Fetch<TraceRow> = (q, cursor) =>
     name: q.name,
     user_id: q.user_id,
     session_id: q.session_id,
+    service: q.service,
     tag: q.tag,
     has_error: q.has_error === "true",
     cursor,

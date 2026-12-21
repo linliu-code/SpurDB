@@ -38,6 +38,19 @@ describe("Sessions", () => {
     expect(params(calls, "/api/sessions")).toEqual({ q: "sess", user_id: "alice" });
   });
 
+  it("sends service from the URL and shows each session's service", async () => {
+    const calls = api((c) =>
+      c.url.pathname === "/api/sessions"
+        ? { body: { range: RANGE, rows: [sessionRow("sess-m", { service: "web-app", service_count: 2 })], next_cursor: null } }
+        : undefined,
+    );
+    renderAt("/sessions?service=web-app");
+    const row = (await screen.findByText("sess-m")).closest("tr")!;
+    expect(within(row).getByText("web-app +1")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Service" })).toBeInTheDocument();
+    expect(params(calls, "/api/sessions")).toEqual({ service: "web-app" });
+  });
+
   it("the filter form adds session contains", async () => {
     api();
     renderAt("/sessions");
