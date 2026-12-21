@@ -415,14 +415,14 @@ async fn one_io_thread_serves_writes_while_an_extension_fetch_hangs() {
     let log = std::fs::read_to_string(&server.log).unwrap();
     assert!(!log.contains("query service failed to start"), "{log}");
     drop(mirror);
-    for _ in 0..600 {
-        if std::fs::read_to_string(&server.log)
-            .unwrap()
-            .contains("query service failed to start")
-        {
+    let mut log = String::new();
+    for _ in 0..200 {
+        log = std::fs::read_to_string(&server.log).unwrap();
+        if log.contains("query service failed to start") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(log.contains("query service failed to start"), "{log}");
     server.stop().await;
 }
