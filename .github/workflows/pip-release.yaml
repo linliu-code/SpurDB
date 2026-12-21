@@ -87,7 +87,7 @@ jobs:
       # Only the wheel ships them, so only its notices carry theirs.
       - name: bundle the DuckDB iceberg and avro extensions
         run: |
-          bash scripts/fetch-duckdb-extensions.sh "${{ matrix.target }}" target/wheel-data/share/spurdb/extensions
+          bash scripts/fetch-duckdb-extensions.sh "${{ matrix.target }}" target/wheel-data/data/share/spurdb/extensions
           printf '\n%s\n' "$(printf '=%.0s' $(seq 1 80))" >> LICENSE.third-party
           cat licenses/duckdb-extensions/THIRD-PARTY-LICENSES.txt >> LICENSE.third-party
 
