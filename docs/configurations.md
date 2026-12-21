@@ -157,7 +157,9 @@ The `parquet`, `json` and `icu` extensions are built into SpurDB, so a local Par
 
 ### Running Iceberg mode offline
 
-The query service needs DuckDB's `iceberg` extension and its `avro` dependency. On a host with network access, download both for the target's DuckDB version and platform (for example `v2.0.1` and `linux_amd64`; `osx_arm64` on Apple silicon):
+The query service needs DuckDB's `iceberg` extension and its `avro` dependency. The pip package (`pip install spurdb`, `uvx spurdb`) and the image built from `Dockerfile.source` ship both in `<prefix>/share/spurdb/extensions` and load them from there (the released image from `Dockerfile` takes them from its wheel, from the first release that bundles them), so Iceberg mode on a local table needs no download and no setting. If a bundled file fails to load, SpurDB logs a warning and fetches the extension as usual. Setting `SPURDB_DUCKDB_EXTENSION_DIRECTORY` turns the bundled files off.
+
+For the release archives and `cargo install`, which do not ship them, on a host with network access, download both for the target's DuckDB version and platform (for example `v2.0.1` and `linux_amd64`; `osx_arm64` on Apple silicon):
 
 ```bash
 dir=/opt/spurdb/duckdb-extensions/v2.0.1/linux_amd64

@@ -1,0 +1,33 @@
+{
+  "libduckdb_sys": "1.20001.0",
+  "duckdb_version": "v2.0.1",
+  "url": "https://extensions.duckdb.org/{version}/{platform}/{name}.duckdb_extension.gz",
+  "sources": {
+    "iceberg": {
+      "repository": "https://github.com/duckdb/duckdb-iceberg",
+      "revision": "f979b5b28a044c49c38a26636ac01bc1f7047fa5"
+    },
+    "avro": {
+      "repository": "https://github.com/duckdb/duckdb-avro",
+      "revision": "4176191c961fe5c0763976b8b869e30ba0e93054"
+    }
+  },
+  "sha256": {
+    "linux_amd64": {
+      "iceberg": "a561747e1f194a8f1e46d0ea057f765ce0f10d3a3bbb33e7593d99fcc645f14d",
+      "avro": "1ea2eadcc163c8e6499b63626c94e033f08c917dc563b734b6ca609fa5858b41"
+    },
+    "linux_arm64": {
+      "iceberg": "13c27c77abc62d47a44856fae6a9f881873bc2c85e032c4a6db5efa6e603e4e6",
+      "avro": "ad036587cf8a85bd5555076e717cccc70ab138fa0cfec07259e676de32354c34"
+    },
+    "osx_amd64": {
+      "iceberg": "f002040b72d57ff05501dd1b6929d169762d58ddb17c8c00022027d998cbdaaa",
+      "avro": "ca8ccca30016ec15b34d25b931214bf67b56a0510c6d4a5f49e85cdf32f55bb1"
+    },
+    "osx_arm64": {
+      "iceberg": "53fe0d62c74353bf860f9ccab8c54bc2ac0859adab48b23a777efc6bf50a8e69",
+      "avro": "f80ac0e8758db578f57bc566a19874d08681eb6dc894bef9262c22ee5cf9b06c"
+    }
+  }
+}

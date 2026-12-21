@@ -618,19 +618,77 @@ fn extension_repository() -> Option<String> {
     setting("SPURDB_DUCKDB_EXTENSION_REPOSITORY")
 }
 
+#[cfg(test)]
+const TEST_BUNDLED_EXTENSIONS: &str = "SPURDB_TEST_BUNDLED_EXTENSIONS";
+
+// The wheel installs the extension files to <prefix>/share; canonical so a symlinked binary
+// (uv tool) still finds them.
+fn bundled_extension_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os(TEST_BUNDLED_EXTENSIONS) {
+        return Some(dir.into());
+    }
+    let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let dir = exe.parent()?.parent()?.join("share/spurdb/extensions");
+    if !dir.is_dir() {
+        tracing::info!(dir = %dir.display(), "no bundled DuckDB extensions");
+        return None;
+    }
+    tracing::info!(dir = %dir.display(), "using bundled DuckDB extensions");
+    Some(dir)
+}
+
 // LOAD first: a built-in extension loads without INSTALL, which would reach the repository.
 fn load_extensions(conn: &duckdb::Connection, names: &[&str]) -> Result<(), ReadError> {
+    let bundled = setting("SPURDB_DUCKDB_EXTENSION_DIRECTORY")
+        .is_none()
+        .then(bundled_extension_dir)
+        .flatten();
     for name in names {
+        let mut failed = String::new();
+        if let Some(dir) = &bundled {
+            if load_bundled(conn, dir, name, &mut failed) {
+                continue;
+            }
+        }
         if conn.execute_batch(&format!("LOAD {name};")).is_ok() {
             continue;
         }
         conn.execute_batch(&format!("INSTALL {name}; LOAD {name};"))
             .map_err(|e| ReadError::Extension {
                 name: (*name).to_string(),
-                detail: e.to_string(),
+                detail: format!("{failed}{e}"),
             })?;
     }
     Ok(())
+}
+
+// iceberg would autoinstall avro by name, so a bundled avro loads first. A file that fails to
+// load falls back to the repository; `failed` keeps its error for the final one.
+fn load_bundled(
+    conn: &duckdb::Connection,
+    dir: &std::path::Path,
+    name: &str,
+    failed: &mut String,
+) -> bool {
+    let mut load = |file: std::path::PathBuf| {
+        let path = file.to_string_lossy();
+        let result = conn.execute_batch(&format!("LOAD '{}';", quote(&path)));
+        if let Err(e) = &result {
+            tracing::warn!(path = %path, error = %e, "could not load a bundled DuckDB extension");
+            failed.push_str(&format!("bundled {path}: {e}; "));
+        }
+        result.is_ok()
+    };
+    let file = dir.join(format!("{name}.duckdb_extension"));
+    if !file.is_file() {
+        return false;
+    }
+    let avro = dir.join("avro.duckdb_extension");
+    if name == "iceberg" && avro.is_file() {
+        load(avro);
+    }
+    load(file)
 }
 
 const S3_SECRET: &str = "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto)";
@@ -1586,6 +1644,99 @@ mod tests {
                 );
                 assert!(error.contains("127.0.0.1:9"), "{error}");
                 std::fs::remove_dir_all(extensions).unwrap();
+            },
+        );
+    }
+
+    // Arms 1 and 2 leave the extension directory unset, so DuckDB uses $HOME/.duckdb; an empty
+    // HOME keeps a cached iceberg from satisfying the fallback.
+    fn bundled_load_error(
+        bundled: &std::path::Path,
+        directory: Option<&std::path::Path>,
+    ) -> (String, String) {
+        let home = scratch("home");
+        let error = temp_env::with_vars(
+            [
+                ("HOME", Some(home.to_str().unwrap())),
+                (TEST_BUNDLED_EXTENSIONS, Some(bundled.to_str().unwrap())),
+                (
+                    "SPURDB_DUCKDB_EXTENSION_DIRECTORY",
+                    directory.map(|d| d.to_str().unwrap()),
+                ),
+                ("SPURDB_DUCKDB_EXTENSION_REPOSITORY", Some(NO_REPOSITORY)),
+            ],
+            || {
+                let conn = duckdb::Connection::open_in_memory().unwrap();
+                extension_settings(&conn)?;
+                load_extensions(&conn, &["iceberg"])
+            },
+        )
+        .expect_err("the bundled files are garbage and the repository is unreachable");
+        std::fs::remove_dir_all(home).unwrap();
+        match error {
+            ReadError::Extension { name, detail } => (name, detail),
+            other => panic!("expected ReadError::Extension, got {other}"),
+        }
+    }
+
+    fn garbage_bundle(with_avro: bool) -> (std::path::PathBuf, String, String) {
+        let bundled = scratch("bundled");
+        let iceberg = bundled.join("iceberg.duckdb_extension");
+        let avro = bundled.join("avro.duckdb_extension");
+        std::fs::write(&iceberg, b"not a DuckDB extension").unwrap();
+        if with_avro {
+            std::fs::write(&avro, b"").unwrap();
+        }
+        let path = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        (bundled, path(iceberg), path(avro))
+    }
+
+    #[test]
+    fn a_bundled_iceberg_that_fails_to_load_is_named_with_the_fallback_error() {
+        in_child(
+            "a_bundled_iceberg_that_fails_to_load_is_named_with_the_fallback_error",
+            || {
+                let (bundled, iceberg, avro) = garbage_bundle(false);
+                let (name, detail) = bundled_load_error(&bundled, None);
+                assert_eq!(name, "iceberg");
+                assert!(detail.contains(&iceberg), "{detail}");
+                assert!(!detail.contains(&avro), "{detail}");
+                assert!(detail.contains("127.0.0.1:9"), "{detail}");
+                std::fs::remove_dir_all(bundled).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn a_bundled_avro_that_fails_to_load_still_tries_the_bundled_iceberg() {
+        in_child(
+            "a_bundled_avro_that_fails_to_load_still_tries_the_bundled_iceberg",
+            || {
+                let (bundled, iceberg, avro) = garbage_bundle(true);
+                let (name, detail) = bundled_load_error(&bundled, None);
+                assert_eq!(name, "iceberg");
+                assert!(detail.contains(&avro), "{detail}");
+                assert!(detail.contains(&iceberg), "{detail}");
+                assert!(detail.contains("127.0.0.1:9"), "{detail}");
+                std::fs::remove_dir_all(bundled).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn an_explicit_extension_directory_wins_over_the_bundled_files() {
+        in_child(
+            "an_explicit_extension_directory_wins_over_the_bundled_files",
+            || {
+                let (bundled, iceberg, avro) = garbage_bundle(true);
+                let directory = scratch("dir");
+                let (name, detail) = bundled_load_error(&bundled, Some(&directory));
+                assert_eq!(name, "iceberg");
+                assert!(detail.contains("127.0.0.1:9"), "{detail}");
+                assert!(!detail.contains(&iceberg), "{detail}");
+                assert!(!detail.contains(&avro), "{detail}");
+                std::fs::remove_dir_all(bundled).unwrap();
+                std::fs::remove_dir_all(directory).unwrap();
             },
         );
     }

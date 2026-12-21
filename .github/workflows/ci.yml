@@ -344,6 +344,10 @@ jobs:
       - name: license collector regression tests
         run: bash scripts/licenses/test.sh
 
+      # The wheel bundles DuckDB extensions pinned to one DuckDB version.
+      - name: bundled DuckDB extensions match Cargo.lock
+        run: bash scripts/fetch-duckdb-extensions.sh --check
+
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24.22.1

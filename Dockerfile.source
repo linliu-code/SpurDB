@@ -64,6 +64,15 @@ COPY --from=dashboard-build /dashboard/dist/THIRD-PARTY-LICENSES.txt ./dashboard
 RUN bash scripts/licenses/install-tools.sh /usr/local/bin \
  && bash scripts/licenses/generate.sh /THIRD-PARTY-LICENSES dashboard-licenses.txt
 
+# ── extensions: the DuckDB iceberg and avro files Iceberg mode loads by path ──
+FROM build AS extensions
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl jq \
+ && rm -rf /var/lib/apt/lists/*
+COPY scripts/fetch-duckdb-extensions.sh ./scripts/
+COPY licenses/duckdb-extensions ./licenses/duckdb-extensions
+RUN bash scripts/fetch-duckdb-extensions.sh "$(uname -m)-unknown-linux-gnu" /extensions
+
 # ── runtime-base: the base of `runtime` (last stage) ─────────────────────────
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime-base
 
@@ -91,6 +100,12 @@ RUN apt-get update \
  && install -d -o 10001 -g 10001 /data
 
 COPY --from=server-build /src/target/release/spurdb /usr/local/bin/spurdb
+# spurdb finds them at <binary>/../share/spurdb/extensions.
+COPY --from=extensions /extensions/ /usr/local/share/spurdb/extensions/
+COPY licenses/duckdb-extensions/THIRD-PARTY-LICENSES.txt /usr/share/doc/spurdb/DUCKDB-EXTENSIONS-LICENSES.txt
+RUN test -s /usr/share/doc/spurdb/DUCKDB-EXTENSIONS-LICENSES.txt \
+ && test -s /usr/local/share/spurdb/extensions/iceberg.duckdb_extension \
+ && test -s /usr/local/share/spurdb/extensions/avro.duckdb_extension
 # DuckDB extensions and query spill files need a writable directory.
 ENV HOME=/tmp \
     SPURDB_QUERY_CACHE_DIR=/tmp/spurdb-read-cache

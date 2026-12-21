@@ -36,3 +36,5 @@ features = ["jemalloc", "duckdb-bundled", "dashboard", "grpc"]
 profile = "dist"
 locked = true
 strip = true
+# Installs to <prefix>/share/spurdb/extensions; pip-release.yaml fetches it before the build.
+data = "target/wheel-data"

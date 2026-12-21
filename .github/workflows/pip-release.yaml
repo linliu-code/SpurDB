@@ -22,6 +22,9 @@ on:
     paths:
       - pyproject.toml
       - .github/workflows/pip-release.yaml
+      - scripts/fetch-duckdb-extensions.sh
+      - licenses/duckdb-extensions/**
+      - src/query_service/duckdb_engine.rs
 
 permissions:
   contents: read
@@ -80,6 +83,14 @@ jobs:
       - name: check release licenses and collect notices
         run: bash scripts/licenses/release.sh LICENSE.third-party dashboard/dist/THIRD-PARTY-LICENSES.txt "${{ matrix.target }}"
 
+      # Iceberg mode loads these by path instead of fetching them from extensions.duckdb.org.
+      # Only the wheel ships them, so only its notices carry theirs.
+      - name: bundle the DuckDB iceberg and avro extensions
+        run: |
+          bash scripts/fetch-duckdb-extensions.sh "${{ matrix.target }}" target/wheel-data/share/spurdb/extensions
+          printf '\n%s\n' "$(printf '=%.0s' $(seq 1 80))" >> LICENSE.third-party
+          cat licenses/duckdb-extensions/THIRD-PARTY-LICENSES.txt >> LICENSE.third-party
+
       # manylinux_2_28 builds against glibc 2.28, so the wheel installs on older distributions
       # than the runner's own glibc would allow. Features and profile come from pyproject.toml.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -94,6 +105,14 @@ jobs:
           for name in LICENSE.txt NOTICE LICENSE.third-party LICENSE.rust-standard-library.html; do
             unzip -l dist/*.whl | grep -q "licenses/$name\$" || { echo "wheel is missing $name" >&2; exit 1; }
           done
+
+      - name: wheel carries the DuckDB extensions and their notices
+        run: |
+          for name in iceberg avro; do
+            unzip -l dist/*.whl | grep -q "\.data/data/share/spurdb/extensions/$name\.duckdb_extension\$" || { echo "wheel is missing $name.duckdb_extension" >&2; exit 1; }
+          done
+          marker=$(head -1 licenses/duckdb-extensions/THIRD-PARTY-LICENSES.txt)
+          unzip -p dist/*.whl '*.dist-info/licenses/LICENSE.third-party' | grep -qxF "$marker" || { echo "the wheel's LICENSE.third-party lacks the DuckDB extension notices" >&2; exit 1; }
 
       # The runner is this wheel's own platform: install it, start the server and write traces.
       - name: installed wheel serves writes
@@ -122,6 +141,28 @@ jobs:
               assert not response.HasField("partial_success"), response
           PY
           kill %1
+          wait || true
+
+      # HT-1: Iceberg mode with extensions.duckdb.org unreachable and an empty HOME, so only
+      # the bundled files can satisfy LOAD iceberg.
+      - name: installed wheel serves Iceberg reads without extension downloads
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir iceberg-home
+          HOME="$RUNNER_TEMP/iceberg-home" SPURDB_TABLE_FORMAT=iceberg SPURDB_DUCKDB_EXTENSION_REPOSITORY=http://127.0.0.1:9 \
+            venv/bin/spurdb start-server --storage-path ./iceberg-data > iceberg.log 2>&1 &
+          for _ in $(seq 1 60); do grep -q 'dashboard listening' iceberg.log && break; sleep 1; done
+          venv/bin/spurdb load-sample-traces || { cat iceberg.log; exit 1; }
+          read=no
+          for _ in $(seq 1 60); do
+            curl -s -o traces.json 127.0.0.1:8080/api/traces && grep -q '"trace_id"' traces.json && { read=yes; break; }
+            sleep 1
+          done
+          kill %1
+          wait || true
+          cat iceberg.log
+          [ "$read" = yes ] || { echo "no trace was read back from the Iceberg table" >&2; exit 1; }
+          ! grep -qE 'query service failed to start|could not load a bundled DuckDB extension' iceberg.log
 
       # The runner's glibc is newer than the wheel's tag promises; this image has glibc 2.28.
       - name: wheel installs and runs on glibc 2.28

@@ -14,9 +14,11 @@ ARG SPURDB_VERSION=0.1.0
 # ── wheel: fetches the binary and its license files; Python stays out of the runtime ──
 FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS wheel
 ARG SPURDB_VERSION
+# A wheel older than the bundled DuckDB extensions has no share/spurdb, hence the mkdir.
 RUN python -m venv /venv \
  && /venv/bin/pip install --no-cache-dir "spurdb==${SPURDB_VERSION}" \
- && mv /venv/lib/python3.13/site-packages/spurdb-*.dist-info/licenses /licenses
+ && mv /venv/lib/python3.13/site-packages/spurdb-*.dist-info/licenses /licenses \
+ && mkdir -p /venv/share/spurdb
 
 # ── runtime-base: the base of `runtime` (last stage) ─────────────────────────
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime-base
@@ -42,6 +44,8 @@ RUN apt-get update \
  && install -d -o 10001 -g 10001 /data
 
 COPY --from=wheel /venv/bin/spurdb /usr/local/bin/spurdb
+# The wheel's DuckDB iceberg and avro extensions; spurdb finds them at <binary>/../share.
+COPY --from=wheel /venv/share/spurdb/ /usr/local/share/spurdb/
 # DuckDB extensions and query spill files need a writable directory.
 ENV HOME=/tmp \
     SPURDB_QUERY_CACHE_DIR=/tmp/spurdb-read-cache
