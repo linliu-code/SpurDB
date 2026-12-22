@@ -1,0 +1,106 @@
+{
+ "eventTime": "2026-12-22T08:59:09.245Z",
+ "eventType": "COMPLETE",
+ "inputs": [],
+ "job": {
+  "facets": {},
+  "name": "v_spark_iceberg_py.append_data.lake_db_orders",
+  "namespace": "agent-test"
+ },
+ "outputs": [
+  {
+   "facets": {
+    "catalog": {
+     "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+     "_schemaURL": "https://openlineage.io/spec/facets/1-1-0/CatalogDatasetFacet.json#/$defs/CatalogDatasetFacet",
+     "framework": "iceberg",
+     "name": "lake",
+     "source": "spark",
+     "type": "hadoop",
+     "warehouseUri": "/data/warehouse"
+    },
+    "symlinks": {
+     "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+     "_schemaURL": "https://openlineage.io/spec/facets/1-0-1/SymlinksDatasetFacet.json#/$defs/SymlinksDatasetFacet",
+     "identifiers": [
+      {
+       "name": "db.orders",
+       "namespace": "file:/data/warehouse",
+       "type": "TABLE"
+      }
+     ]
+    },
+    "version": {
+     "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+     "_schemaURL": "https://openlineage.io/spec/facets/1-0-1/DatasetVersionDatasetFacet.json#/$defs/DatasetVersionDatasetFacet",
+     "datasetVersion": "3003766085535232901"
+    }
+   },
+   "name": "/data/warehouse/db/orders",
+   "namespace": "file",
+   "outputFacets": {
+    "icebergCommitReport": {
+     "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+     "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/IcebergCommitReportOutputDatasetFacet.json",
+     "commitMetrics": {
+      "addedDataFiles": 1.0,
+      "addedFilesSizeInBytes": 660.0,
+      "addedRecords": 1.0,
+      "attempts": 1.0,
+      "totalDataFiles": 3.0,
+      "totalDeleteFiles": 0.0,
+      "totalDuration": 111.0,
+      "totalEqualityDeletes": 0.0,
+      "totalFilesSizeInBytes": 1946.0,
+      "totalPositionalDeletes": 0.0,
+      "totalRecords": 3.0
+     },
+     "metadata": {
+      "app-id": "local-1797929943902",
+      "app-name": "v_spark_iceberg.py",
+      "engine-name": "spark",
+      "engine-version": "3.4.1",
+      "iceberg-version": "Apache Iceberg 1.11.0 (commit 6976e020b894f6a6777704df2b8c4458cb291ae9)"
+     },
+     "operation": "append",
+     "sequenceNumber": 2.0,
+     "snapshotId": 3.003766085535233e+18
+    },
+    "outputStatistics": {
+     "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+     "_schemaURL": "https://openlineage.io/spec/facets/1-0-2/OutputStatisticsOutputDatasetFacet.json#/$defs/OutputStatisticsOutputDatasetFacet",
+     "fileCount": 1,
+     "rowCount": 1,
+     "size": 660
+    }
+   }
+  }
+ ],
+ "producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+ "run": {
+  "facets": {
+   "parent": {
+    "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+    "_schemaURL": "https://openlineage.io/spec/facets/1-2-0/ParentRunFacet.json#/$defs/ParentRunFacet",
+    "job": {
+     "name": "v_spark_iceberg_py",
+     "namespace": "agent-test"
+    },
+    "root": {
+     "job": {
+      "name": "1d3bb9877134f5cc",
+      "namespace": "spurdb"
+     },
+     "run": {
+      "runId": "0807b9ea-03f0-e4d8-c549-08749c9350b8"
+     }
+    },
+    "run": {
+     "runId": "01a29cf9-c690-72c8-bdda-a1b8cbb0010c"
+    }
+   }
+  },
+  "runId": "01a29cf9-d612-7138-926d-c2839c49a36e"
+ },
+ "schemaURL": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent"
+}

@@ -1187,3 +1187,50 @@ async fn large_explicit_and_sdk_payloads_remain_inline() {
         );
     }
 }
+
+const LINEAGE_COMPLETE: &str =
+    include_str!("../fixtures/openlineage/spark_iceberg_append_complete.json");
+
+fn post_lineage(body: String) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/lineage")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_started_openlineage_event_is_stored_as_a_span_in_the_agent_trace() {
+    let dir = tempdir("lineage");
+    let res = app(&dir)
+        .oneshot(post_lineage(LINEAGE_COMPLETE.into()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let file = table_file(&dir, "traces");
+    assert_eq!(read_col(&file, "trace_id"), vec!["0807b9ea03f0e4d8c54908749c9350b8"]);
+    assert_eq!(read_col(&file, "parent_span_id"), vec!["1d3bb9877134f5cc"]);
+    assert_eq!(read_col(&file, "type"), vec!["EVENT"]);
+    assert!(read_col(&file, "output")[0].contains(r#""datasetVersion":"3003766085535232901""#));
+}
+
+#[tokio::test]
+async fn an_openlineage_event_no_agent_started_is_acknowledged_and_not_stored() {
+    let dir = tempdir("lineage-other");
+    let event = LINEAGE_COMPLETE.replace(r#""namespace": "spurdb""#, r#""namespace": "airflow""#);
+    assert_ne!(event, LINEAGE_COMPLETE);
+    let res = app(&dir).oneshot(post_lineage(event)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!dir.exists(), "nothing written for an event no agent started");
+}
+
+#[tokio::test]
+async fn a_malformed_openlineage_event_is_refused() {
+    let dir = tempdir("lineage-bad");
+    for body in ["not json", r#"{"eventType":"COMPLETE"}"#] {
+        let res = app(&dir).oneshot(post_lineage(body.into())).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(!dir.exists());
+}

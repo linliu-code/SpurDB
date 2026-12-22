@@ -4,6 +4,7 @@
 //! The `spurdb` command line: `start-server`, `load-sample-traces` and help.
 
 mod query_service;
+mod run;
 mod writer;
 
 use std::future::Future;
@@ -24,6 +25,9 @@ enum Command {
         url: String,
         seed: String,
     },
+    Run {
+        command: Vec<String>,
+    },
     Help,
 }
 
@@ -40,6 +44,10 @@ Commands:
   load-sample-traces [--num-traces 100] [--url http://127.0.0.1:4318] [--seed 1]
       Sends synthetic agent traces (100 by default, about 1,000 spans; at most 10000) as standard OTLP
       to a running server.
+  run -- spark-submit|spark-sql|pyspark|spark-shell ARGS
+      Runs a Spark job an agent started with OpenLineage reporting to SpurDB under the agent's
+      tool call (TRACEPARENT), so its table commits show in agent_writes. SPURDB_LINEAGE_URL
+      defaults to http://127.0.0.1:4318.
   help
       Prints this help.";
 
@@ -53,6 +61,12 @@ fn command(args: &[String]) -> Result<Command> {
         [arg] if is_help(arg) => Ok(Command::Help),
         [cmd, rest @ ..] if cmd == "start-server" => start_server(rest),
         [cmd, rest @ ..] if cmd == "load-sample-traces" => load_sample_traces(rest),
+        [cmd, sep, rest @ ..] if cmd == "run" && sep == "--" && !rest.is_empty() => {
+            Ok(Command::Run {
+                command: rest.to_vec(),
+            })
+        }
+        [cmd, ..] if cmd == "run" => Err("usage: spurdb run -- <spark command> ARGS".into()),
         [cmd, ..] => Err(format!("unknown command {cmd}; use spurdb --help").into()),
     }
 }
@@ -176,6 +190,14 @@ fn real_main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    if let Command::Run { command } = &command {
+        let status = run::run(command)?;
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None;
+        std::process::exit(status.code().or(signal.map(|s| 128 + s)).unwrap_or(1));
+    }
     // A client of a running writer: no server configuration or resource checks.
     if let Command::LoadSampleTraces {
         num_traces,
@@ -222,7 +244,9 @@ fn real_main() -> Result<()> {
                 write,
                 read,
             } => run(&storage_path, write, read).await,
-            Command::LoadSampleTraces { .. } | Command::Help => unreachable!(),
+            Command::LoadSampleTraces { .. } | Command::Run { .. } | Command::Help => {
+                unreachable!()
+            }
         }
     })
 }
@@ -364,6 +388,21 @@ mod tests {
         }
         assert!(with(&["--services"]).is_err());
         assert!(with(&["--services", "writer", "ignored"]).is_err());
+    }
+
+    #[test]
+    fn run_takes_the_job_command_after_a_separator() {
+        assert_eq!(
+            parse(&["run", "--", "spark-submit", "--master", "local", "job.py"]).unwrap(),
+            Command::Run {
+                command: ["spark-submit", "--master", "local", "job.py"]
+                    .map(String::from)
+                    .to_vec()
+            }
+        );
+        for args in [&["run"][..], &["run", "--"], &["run", "spark-submit"]] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

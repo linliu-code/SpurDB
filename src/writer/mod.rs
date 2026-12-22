@@ -11,6 +11,7 @@ pub mod endpoint;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod iceberg;
+pub mod lineage;
 pub mod local_storage;
 pub mod object_storage;
 pub mod otlp;

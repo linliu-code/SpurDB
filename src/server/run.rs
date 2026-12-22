@@ -1,0 +1,298 @@
+// Copyright 2026 Onehouse, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! `spurdb run -- <command>`: runs a data job an agent started, with OpenLineage pointed at
+//! SpurDB and the agent's tool call as the parent run. See docs/storage-and-data-models.md#agent-write-lineage.
+
+use crate::writer::lineage::NAMESPACE;
+
+const SPARK: [&str; 4] = ["spark-submit", "spark-sql", "pyspark", "spark-shell"];
+
+/// The command with the lineage settings added after the program name.
+pub(super) fn with_lineage(
+    command: &[String],
+    traceparent: Option<&str>,
+    url: &str,
+) -> Result<Vec<String>, String> {
+    let (program, rest) = command
+        .split_first()
+        .ok_or("usage: spurdb run -- <spark-submit|spark-sql|pyspark|spark-shell> ARGS")?;
+    let base = std::path::Path::new(program)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or_default();
+    if !SPARK.contains(&base) {
+        return Err(format!(
+            "spurdb run supports {}, not {base:?}",
+            SPARK.join(", ")
+        ));
+    }
+    // Refusing beats running untracked: a write with no lineage cannot be found to revert.
+    let tp = traceparent.ok_or("TRACEPARENT is not set; run this from an agent's tool call")?;
+    let (trace, span) = parse_traceparent(tp)?;
+    let run_id = format!(
+        "{}-{}-{}-{}-{}",
+        &trace[..8],
+        &trace[8..12],
+        &trace[12..16],
+        &trace[16..20],
+        &trace[20..]
+    );
+    const LISTENER: &str = "io.openlineage.spark.agent.OpenLineageSparkListener";
+    let mut kept = Vec::with_capacity(rest.len());
+    let mut listeners = vec![];
+    let mut it = rest.iter();
+    // Options precede the application; what follows it is the job's own arguments.
+    while let Some(arg) = it.next() {
+        let conf = match arg.as_str() {
+            "--conf" | "-c" => it.next().map(|v| (arg.as_str(), v.as_str())),
+            a => a.strip_prefix("--conf=").map(|v| ("--conf", v)),
+        };
+        if let Some((flag, kv)) = conf {
+            if let Some(l) = kv.strip_prefix("spark.extraListeners=") {
+                listeners.extend(l.split(',').map(str::to_string));
+            } else if kv.starts_with("spark.openlineage.") {
+                return Err(format!("{kv} would override spurdb run's lineage settings"));
+            } else {
+                kept.extend([flag.to_string(), kv.to_string()]);
+            }
+            continue;
+        }
+        kept.push(arg.clone());
+        if !arg.starts_with('-') {
+            kept.extend(it.cloned());
+            break;
+        }
+        if takes_value(arg) {
+            kept.extend(it.next().cloned());
+        }
+    }
+    listeners.retain(|l| !l.is_empty() && l != LISTENER);
+    listeners.push(LISTENER.into());
+    let confs = [
+        ("spark.extraListeners", listeners.join(",")),
+        ("spark.openlineage.transport.type", "http".into()),
+        ("spark.openlineage.transport.url", url.into()),
+        (
+            "spark.openlineage.transport.endpoint",
+            "/api/v1/lineage".into(),
+        ),
+        ("spark.openlineage.parentJobNamespace", NAMESPACE.into()),
+        ("spark.openlineage.parentJobName", span.clone()),
+        ("spark.openlineage.parentRunId", run_id.clone()),
+        ("spark.openlineage.rootParentJobNamespace", NAMESPACE.into()),
+        ("spark.openlineage.rootParentJobName", span),
+        ("spark.openlineage.rootParentRunId", run_id),
+    ];
+    let mut out = vec![program.clone()];
+    for (k, v) in confs {
+        out.extend(["--conf".to_string(), format!("{k}={v}")]);
+    }
+    out.extend(kept);
+    Ok(out)
+}
+
+/// spark-submit's options without a value; every other option takes one.
+fn takes_value(arg: &str) -> bool {
+    const FLAGS: [&str; 8] = [
+        "--verbose",
+        "-v",
+        "--version",
+        "--help",
+        "-h",
+        "--supervise",
+        "--silent",
+        "-S",
+    ];
+    !arg.contains('=') && !FLAGS.contains(&arg)
+}
+
+/// `00-<trace>-<span>-<flags>` (W3C), as Claude Code sets it for each tool call.
+fn parse_traceparent(tp: &str) -> Result<(String, String), String> {
+    let parts: Vec<_> = tp.trim().split('-').collect();
+    let ok = |s: &str, n| {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+    };
+    match parts.as_slice() {
+        [_, trace, span, _] if ok(trace, 32) && ok(span, 16) => {
+            Ok((trace.to_ascii_lowercase(), span.to_ascii_lowercase()))
+        }
+        _ => Err(format!("TRACEPARENT {tp:?} is not a W3C traceparent")),
+    }
+}
+
+/// Runs the command with lineage on and exits with its status.
+pub(super) fn run(command: &[String]) -> Result<std::process::ExitStatus, String> {
+    let url =
+        std::env::var("SPURDB_LINEAGE_URL").unwrap_or_else(|_| "http://127.0.0.1:4318".into());
+    let tp = std::env::var("TRACEPARENT").ok();
+    let argv = with_lineage(command, tp.as_deref(), &url)?;
+    std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .map_err(|e| format!("{}: {e}", argv[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TP: &str = "00-0807b9ea03f0e4d8c54908749c9350b8-1d3bb9877134f5cc-01";
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn conf(out: &[String], key: &str) -> Option<String> {
+        out.windows(2)
+            .find(|w| w[0] == "--conf" && w[1].starts_with(&format!("{key}=")))
+            .map(|w| w[1][key.len() + 1..].to_string())
+    }
+
+    #[test]
+    fn a_spark_job_reports_to_spurdb_under_the_agent_tool_call() {
+        let out = with_lineage(
+            &args(&[
+                "/opt/spark/bin/spark-submit",
+                "--master",
+                "local[2]",
+                "job.py",
+                "--x",
+            ]),
+            Some(TP),
+            "http://127.0.0.1:4318",
+        )
+        .unwrap();
+        assert_eq!(out[0], "/opt/spark/bin/spark-submit");
+        assert_eq!(
+            &out[out.len() - 4..],
+            &args(&["--master", "local[2]", "job.py", "--x"])
+        );
+        for (k, v) in [
+            (
+                "spark.extraListeners",
+                "io.openlineage.spark.agent.OpenLineageSparkListener",
+            ),
+            ("spark.openlineage.transport.type", "http"),
+            ("spark.openlineage.transport.url", "http://127.0.0.1:4318"),
+            ("spark.openlineage.transport.endpoint", "/api/v1/lineage"),
+            ("spark.openlineage.parentJobNamespace", "spurdb"),
+            ("spark.openlineage.parentJobName", "1d3bb9877134f5cc"),
+            (
+                "spark.openlineage.parentRunId",
+                "0807b9ea-03f0-e4d8-c549-08749c9350b8",
+            ),
+            ("spark.openlineage.rootParentJobNamespace", "spurdb"),
+            ("spark.openlineage.rootParentJobName", "1d3bb9877134f5cc"),
+            (
+                "spark.openlineage.rootParentRunId",
+                "0807b9ea-03f0-e4d8-c549-08749c9350b8",
+            ),
+        ] {
+            assert_eq!(conf(&out, k).as_deref(), Some(v), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_converter_accepts_the_parent_this_command_sets() {
+        let out = with_lineage(
+            &args(&["spark-sql", "-e", "select 1"]),
+            Some(TP),
+            "http://h:1",
+        )
+        .unwrap();
+        let event = serde_json::json!({
+            "eventTime": "2026-12-22T08:59:09.245Z", "eventType": "COMPLETE", "producer": "p",
+            "schemaURL": "s", "job": {"namespace": "spark", "name": "j"},
+            "run": {"runId": "01a29cf9-d612-7138-926d-c2839c49a36e", "facets": {"parent": {
+                "job": {"namespace": conf(&out, "spark.openlineage.parentJobNamespace"),
+                        "name": conf(&out, "spark.openlineage.parentJobName")},
+                "run": {"runId": conf(&out, "spark.openlineage.parentRunId")}}}}});
+        let span = crate::writer::lineage::to_span(&event).unwrap().unwrap();
+        assert_eq!(span.trace_id, "0807b9ea03f0e4d8c54908749c9350b8");
+        assert_eq!(span.parent_span_id, "1d3bb9877134f5cc");
+    }
+
+    #[test]
+    fn an_existing_listener_is_kept_alongside_openlineage() {
+        let out = with_lineage(
+            &args(&["pyspark", "--conf", "spark.extraListeners=com.acme.Audit"]),
+            Some(TP),
+            "http://h:1",
+        )
+        .unwrap();
+        let listeners: Vec<_> = out
+            .windows(2)
+            .filter(|w| w[0] == "--conf" && w[1].starts_with("spark.extraListeners="))
+            .collect();
+        assert_eq!(listeners.len(), 1, "{out:?}");
+        assert_eq!(
+            listeners[0][1],
+            "spark.extraListeners=com.acme.Audit,io.openlineage.spark.agent.OpenLineageSparkListener"
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_a_listener_conf_is_merged() {
+        for spelling in [
+            &["--conf=spark.extraListeners=com.acme.Audit"][..],
+            &["-c", "spark.extraListeners=com.acme.Audit"],
+        ] {
+            let mut cmd = vec!["spark-submit"];
+            cmd.extend_from_slice(spelling);
+            cmd.push("job.py");
+            let out = with_lineage(&args(&cmd), Some(TP), "http://h:1").unwrap();
+            assert_eq!(
+                conf(&out, "spark.extraListeners").as_deref(),
+                Some("com.acme.Audit,io.openlineage.spark.agent.OpenLineageSparkListener")
+            );
+            assert!(
+                !out.iter()
+                    .any(|a| a.contains("com.acme.Audit") && !a.contains("OpenLineage")),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_openlineage_conf_that_would_override_attribution_is_refused() {
+        for arg in [
+            "spark.openlineage.parentJobNamespace=other",
+            "spark.openlineage.transport.url=http://elsewhere",
+        ] {
+            let cmd = args(&["spark-submit", "--conf", arg, "job.py"]);
+            assert!(with_lineage(&cmd, Some(TP), "http://h:1").is_err(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn the_job_arguments_after_the_application_are_passed_through_untouched() {
+        let tail = ["job.py", "--conf", "spark.extraListeners=x", "-c", "y"];
+        let mut cmd = vec!["spark-submit", "--master", "local", "--verbose"];
+        cmd.extend_from_slice(&tail);
+        let out = with_lineage(&args(&cmd), Some(TP), "http://h:1").unwrap();
+        assert_eq!(&out[out.len() - tail.len()..], &args(&tail)[..]);
+        assert_eq!(
+            &out[out.len() - tail.len() - 3..out.len() - tail.len()],
+            &args(&["--master", "local", "--verbose"])[..]
+        );
+    }
+
+    #[test]
+    fn without_the_agent_context_or_a_spark_command_nothing_runs_untracked() {
+        let spark = args(&["spark-submit", "job.py"]);
+        assert!(with_lineage(&spark, None, "http://h:1").is_err());
+        for bad in [
+            "garbage",
+            "00-00000000000000000000000000000000-1d3bb9877134f5cc-01",
+            "00-0807b9ea03f0e4d8c54908749c9350b8-xyz-01",
+        ] {
+            assert!(
+                with_lineage(&spark, Some(bad), "http://h:1").is_err(),
+                "{bad}"
+            );
+        }
+        assert!(with_lineage(&args(&["python", "job.py"]), Some(TP), "http://h:1").is_err());
+        assert!(with_lineage(&[], Some(TP), "http://h:1").is_err());
+    }
+}

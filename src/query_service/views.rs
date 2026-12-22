@@ -7,7 +7,15 @@
 
 use crate::pricing::Prices;
 
-pub const NAMES: [&str; 5] = ["llm_calls", "tool_calls", "errors", "turns", "sessions"];
+pub const NAMES: [&str; 7] = [
+    "llm_calls",
+    "tool_calls",
+    "errors",
+    "turns",
+    "sessions",
+    "agent_writes",
+    "agent_write_reverts",
+];
 
 /// Write mints `t-<trace_id>` as a parentless span's parent (`dashboard/sql.rs` ROOT).
 const ROOT: &str =
@@ -157,12 +165,47 @@ pub fn bodies(latest: &str, prices: &Prices) -> Vec<(&'static str, String)> {
         "trace_id, trace_user",
         "true",
     );
+    // Committed outputs of runs an agent started (src/writer/lineage.rs); `version` is the
+    // engine's snapshot id as text, exact where a JSON number would not be.
+    let writes = format!(
+        "(SELECT trace_id, session_id, user_id, tool_span_id, job, run_id, committed_at, \
+         json_extract_string(d, '$.facets.catalog.name') AS catalog, \
+         json_extract_string(d, '$.facets.symlinks.identifiers[0].name') AS table_name, \
+         json_extract_string(d, '$.namespace') AS dataset_namespace, \
+         json_extract_string(d, '$.name') AS dataset_name, \
+         json_extract_string(d, '$.facets.version.datasetVersion') AS snapshot_id, \
+         TRY_CAST(json_extract(d, '$.outputFacets.outputStatistics.rowCount') AS BIGINT) AS \"rows\" \
+         FROM (SELECT trace_id, {OWN_IDS}, parent_span_id AS tool_span_id, name AS job, \
+         attributes['openlineage.run_id'] AS run_id, start_time AS committed_at, \
+         unnest(CASE WHEN json_valid(output) AND json_type(output) = 'ARRAY' \
+         THEN CAST(json(output) AS JSON[]) END) AS d \
+         FROM {base} AS b WHERE scope_name = 'openlineage' \
+         AND attributes['openlineage.event_type'] = 'COMPLETE') AS o \
+         WHERE json_extract_string(d, '$.facets.version.datasetVersion') IS NOT NULL)"
+    );
+    let reverts = format!(
+        "(SELECT w.*, a.spark_app_ids, a.agent_started_at FROM \
+         (SELECT trace_id, any_value(session_id) AS session_id, any_value(user_id) AS user_id, \
+         catalog, table_name, dataset_namespace, dataset_name, \
+         list(DISTINCT snapshot_id ORDER BY snapshot_id) AS snapshot_ids, \
+         min(committed_at) AS first_committed_at, max(committed_at) AS last_committed_at \
+         FROM {writes} AS w \
+         GROUP BY trace_id, catalog, table_name, dataset_namespace, dataset_name) AS w \
+         LEFT JOIN (SELECT trace_id, list(DISTINCT attributes['openlineage.spark.app_id'] \
+         ORDER BY attributes['openlineage.spark.app_id']) AS spark_app_ids, \
+         min(start_time) AS agent_started_at \
+         FROM {latest} AS t WHERE scope_name = 'openlineage' \
+         AND attributes['openlineage.spark.app_id'] IS NOT NULL GROUP BY trace_id) AS a \
+         USING (trace_id))"
+    );
     vec![
         ("llm_calls", llm_calls),
         ("tool_calls", tool_calls),
         ("errors", errors),
         ("turns", turns),
         ("sessions", sessions),
+        ("agent_writes", writes),
+        ("agent_write_reverts", reverts),
     ]
 }
 

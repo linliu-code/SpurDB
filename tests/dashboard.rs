@@ -1790,3 +1790,144 @@ async fn views_use_the_loaded_price_list_and_explain_survives_a_slash_in_a_patte
             .unwrap_or_else(|e| panic!("{v}: {e:?}"));
     }
 }
+
+fn lineage_span(event: serde_json::Value) -> Span {
+    spurdb::writer::lineage::to_span(&event)
+        .unwrap()
+        .expect("an agent's event")
+}
+
+fn lineage_events() -> Vec<Span> {
+    let fixture = |name: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/openlineage/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let first = fixture("spark_iceberg_append_complete");
+    let mut second = first.clone();
+    second["run"]["runId"] = "01a29cf9-e000-7000-8000-000000000002".into();
+    second["eventTime"] = "2026-12-22T08:59:12.000Z".into();
+    second["outputs"][0]["facets"]["version"]["datasetVersion"] = "5214825384741882794".into();
+    let mut running = first.clone();
+    running["eventType"] = "RUNNING".into();
+    running["outputs"][0]["facets"]
+        .as_object_mut()
+        .unwrap()
+        .remove("version");
+    // Not lineage JSON: must not break the views for every other row.
+    let mut junk = Span {
+        trace_id: "0807b9ea03f0e4d8c54908749c9350b8".into(),
+        span_id: "eeeeeeeeeeeeeeee".into(),
+        parent_span_id: "1d3bb9877134f5cc".into(),
+        scope_name: Some("openlineage".into()),
+        ..Span::default()
+    };
+    for (k, v) in [
+        ("openlineage.event_type", "COMPLETE"),
+        ("trace.observation.output", "{not json"),
+    ] {
+        junk.attributes.insert(k.into(), AnyValue::Str(v.into()));
+    }
+    let mut object = junk.clone();
+    object.span_id = "ffffffffffffffff".into();
+    object.attributes.insert(
+        "trace.observation.output".into(),
+        AnyValue::Str("{}".into()),
+    );
+    let mut other = first.clone();
+    other["run"]["facets"]["parent"]["root"]["run"]["runId"] =
+        "9f36cbb0-9e1e-0d3d-c63e-363a6c9a5f1e".into();
+    other["run"]["runId"] = "01a29cf9-e000-7000-8000-000000000003".into();
+    other["outputs"][0]["facets"]["symlinks"]["identifiers"][0]["name"] = "db.returns".into();
+    other["outputs"][0]["facets"]["version"]["datasetVersion"] = "77".into();
+    let mut spans: Vec<Span> = [fixture("spark_app_start"), first, second, running, other]
+        .into_iter()
+        .map(lineage_span)
+        .collect();
+    spans.extend([junk, object]);
+    spans
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_writes_name_each_commit_an_agent_made_and_how_to_revert_them() {
+    const T: &str = "0807b9ea03f0e4d8c54908749c9350b8";
+    const OTHER: &str = "9f36cbb09e1e0d3dc63e363a6c9a5f1e";
+    let mut spans = vec![
+        with(
+            named(
+                span(T, "aaaaaaaaaaaaaaaa", "", 0, vec![]),
+                "claude_code.interaction",
+            ),
+            who("lin", "s-42"),
+        ),
+        span(T, "1d3bb9877134f5cc", "aaaaaaaaaaaaaaaa", 1, vec![]),
+        with(
+            named(
+                span(OTHER, "bbbbbbbbbbbbbbbb", "", 0, vec![]),
+                "claude_code.interaction",
+            ),
+            who("kim", "s-7"),
+        ),
+    ];
+    spans.extend(lineage_events());
+    let read = ReadClient::connect(&serve_read_with("agent-writes", &spans).await)
+        .await
+        .unwrap();
+
+    let writes = sql_rows(
+        &read,
+        "SELECT * FROM agent_writes ORDER BY committed_at, trace_id",
+    )
+    .await;
+    let got: Vec<_> = writes
+        .iter()
+        .map(|r| {
+            (
+                r["trace_id"].as_str().unwrap(),
+                r["session_id"].as_str().unwrap(),
+                r["table_name"].as_str().unwrap(),
+                r["snapshot_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // RUNNING and START carry no committed snapshot, so they are not writes.
+    assert_eq!(
+        got,
+        vec![
+            (T, "s-42", "db.orders", "3003766085535232901"),
+            (OTHER, "s-7", "db.returns", "77"),
+            (T, "s-42", "db.orders", "5214825384741882794"),
+        ]
+    );
+    let w = &writes[0];
+    assert_eq!(w["user_id"], "lin");
+    assert_eq!(w["tool_span_id"], "1d3bb9877134f5cc");
+    assert_eq!(w["catalog"], "lake");
+    assert_eq!(w["rows"], 1);
+    assert_eq!(w["job"], "v_spark_iceberg_py.append_data.lake_db_orders");
+
+    let plan = sql_rows(
+        &read,
+        &format!("SELECT * FROM agent_write_reverts WHERE trace_id = '{T}'"),
+    )
+    .await;
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0]["catalog"], "lake");
+    assert_eq!(plan[0]["table_name"], "db.orders");
+    assert_eq!(
+        plan[0]["snapshot_ids"],
+        serde_json::json!(["3003766085535232901", "5214825384741882794"])
+    );
+    assert_eq!(plan[0]["session_id"], "s-42");
+    assert_eq!(
+        plan[0]["spark_app_ids"],
+        serde_json::json!(["local-1797929943902"])
+    );
+    assert!(plan[0]["agent_started_at"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-12-22"));
+}

@@ -1,0 +1,45 @@
+{
+ "eventTime": "2026-12-22T08:59:03.476Z",
+ "eventType": "START",
+ "inputs": [],
+ "job": {
+  "facets": {},
+  "name": "v_spark_iceberg_py",
+  "namespace": "agent-test"
+ },
+ "outputs": [],
+ "producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+ "run": {
+  "facets": {
+   "parent": {
+    "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+    "_schemaURL": "https://openlineage.io/spec/facets/1-2-0/ParentRunFacet.json#/$defs/ParentRunFacet",
+    "job": {
+     "name": "1d3bb9877134f5cc",
+     "namespace": "spurdb"
+    },
+    "root": {
+     "job": {
+      "name": "1d3bb9877134f5cc",
+      "namespace": "spurdb"
+     },
+     "run": {
+      "runId": "0807b9ea-03f0-e4d8-c549-08749c9350b8"
+     }
+    },
+    "run": {
+     "runId": "0807b9ea-03f0-e4d8-c549-08749c9350b8"
+    }
+   },
+   "spark_applicationDetails": {
+    "_producer": "https://github.com/OpenLineage/OpenLineage/tree/1.56.0/integration/spark",
+    "_schemaURL": "https://openlineage.io/spark/facets/spark_applicationDetails.json",
+    "appName": "v_spark_iceberg.py",
+    "applicationId": "local-1797929943902",
+    "master": "local[2]"
+   }
+  },
+  "runId": "01a29cf9-c690-72c8-bdda-a1b8cbb0010c"
+ },
+ "schemaURL": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent"
+}

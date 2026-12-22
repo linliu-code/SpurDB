@@ -124,6 +124,7 @@ pub fn body_idle_timeout() -> tower_http::timeout::RequestBodyTimeoutLayer {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/traces", post(write_traces))
+        .route("/api/v1/lineage", post(write_lineage))
         .route("/v1/metrics", post(unsupported_signal))
         .route("/v1/logs", post(unsupported_signal))
         .route("/v1development/profiles", post(unsupported_signal))
@@ -450,6 +451,23 @@ async fn handle_write_request(
 
     submit_spans(&state, spans, body.len()).await?;
     Ok(encoding)
+}
+
+/// OpenLineage's HTTP transport path. Only events an agent started are stored; others get
+/// an empty 200 so the job does not retry them.
+async fn write_lineage(State(state): State<AppState>, body: Body) -> Result<Response, WriteError> {
+    check_rate_limit(&state)?;
+    let body = read_capped(body, state.max_body_bytes.unwrap_or(usize::MAX)).await?;
+    let _admitted = admit(&state, body.len())?;
+    let event: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| WriteError::Malformed(format!("OpenLineage event: {e}")))?;
+    let span = crate::writer::lineage::to_span(&event)
+        .map_err(|e| WriteError::Malformed(format!("OpenLineage event: {e}")))?;
+    let stored = span.is_some();
+    if let Some(span) = span {
+        submit_spans(&state, vec![span], body.len()).await?;
+    }
+    Ok(axum::Json(serde_json::json!({ "stored": stored })).into_response())
 }
 
 /// Shared by HTTP and gRPC, so both transports shed on the same budget.
