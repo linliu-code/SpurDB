@@ -183,13 +183,33 @@ pub(super) fn refuse_spark_connect_outside_argv(
     Ok(())
 }
 
-/// java.util.Properties lines, as Spark reads them: `k v`, `k=v`, `k:v`, `\\` continues a line.
+/// java.util.Properties lines, as Spark reads them: `k v`, `k=v`, `k:v`, escapes, `\` continues a line.
 fn properties(text: &str) -> Vec<(String, String)> {
+    const WS: [char; 3] = [' ', '\t', '\x0c'];
     let mut out = vec![];
     let mut logical = String::new();
-    for line in text.lines() {
-        let line = line.trim_start();
-        if logical.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+    let normalized = text.replace("\r\n", "\n");
+    let mut flush = |entry: String| {
+        let mut escaped = false;
+        let end = entry
+            .char_indices()
+            .find(|&(_, c)| {
+                let sep = !escaped && (c == '=' || c == ':' || WS.contains(&c));
+                escaped = !escaped && c == '\\';
+                sep
+            })
+            .map_or(entry.len(), |(i, _)| i);
+        let (k, rest) = entry.split_at(end);
+        let rest = rest.trim_start_matches(WS);
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+        let v = rest.trim_start_matches(WS);
+        if !k.is_empty() {
+            out.push((unescape(k), unescape(v).trim().to_string()));
+        }
+    };
+    for line in normalized.split(['\n', '\r']) {
+        let line = line.trim_start_matches(WS);
+        if logical.is_empty() && (line.is_empty() || line.starts_with(['#', '!'])) {
             continue;
         }
         let trailing = line.len() - line.trim_end_matches('\\').len();
@@ -198,18 +218,47 @@ fn properties(text: &str) -> Vec<(String, String)> {
             continue;
         }
         logical.push_str(line);
-        let entry = std::mem::take(&mut logical);
-        let end = entry
-            .find(|c: char| c == '=' || c == ':' || c.is_whitespace())
-            .unwrap_or(entry.len());
-        let (k, rest) = entry.split_at(end);
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim();
-        if !k.is_empty() {
-            out.push((k.to_string(), rest.to_string()));
+        flush(std::mem::take(&mut logical));
+    }
+    if !logical.is_empty() {
+        flush(logical);
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\x0c'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+            }
+            Some(other) => out.push(other),
+            None => {}
         }
     }
     out
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 /// The launcher's real path, so its `../conf` is Spark's even through a symlink on PATH.
@@ -219,7 +268,7 @@ fn locate(program: &str, path: Option<&str>) -> Option<PathBuf> {
     }
     std::env::split_paths(path?)
         .map(|d| d.join(program))
-        .find(|p| p.is_file())
+        .find(|p| is_executable(p))
         .and_then(|p| p.canonicalize().ok())
 }
 
@@ -505,6 +554,18 @@ mod tests {
             );
         }
         assert!(check(&props, &[], &[("/p.conf", "! spark.remote sc://h")]).is_ok());
+        for text in [
+            "spark\\.remote sc://h",
+            "spark.master=\\sc://h",
+            "spark.api.mode=conn\\u0065ct",
+            "spark.master local\rspark.remote sc://h",
+            "spark.remote sc://h\\",
+        ] {
+            assert!(
+                check(&props, &[], &[("/p.conf", text)]).is_err(),
+                "{text:?}"
+            );
+        }
         let spark4 = [
             "spark-submit",
             "--load-spark-defaults",
@@ -526,17 +587,24 @@ mod tests {
         assert!(check(&after_app, &[], &[("/p.conf", defaults)]).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_launcher_found_on_path_is_located_through_its_symlink() {
         let dir = std::env::temp_dir().join(format!("spurdb-run-{}", std::process::id()));
         let (home, bin) = (dir.join("spark"), dir.join("bin"));
         std::fs::create_dir_all(home.join("bin")).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
         std::fs::write(home.join("bin/spark-submit"), "").unwrap();
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(home.join("bin/spark-submit"), exec).unwrap();
+        let decoy = dir.join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("spark-submit"), "").unwrap();
         let _ = std::fs::remove_file(bin.join("spark-submit"));
         std::os::unix::fs::symlink(home.join("bin/spark-submit"), bin.join("spark-submit"))
             .unwrap();
-        let path = std::env::join_paths([dir.join("missing"), bin]).unwrap();
+        let path = std::env::join_paths([dir.join("missing"), decoy, bin]).unwrap();
         let found = locate("spark-submit", path.to_str()).unwrap();
         assert_eq!(found, home.join("bin/spark-submit").canonicalize().unwrap());
         let defaults = found.parent().unwrap().join("../conf/spark-defaults.conf");
