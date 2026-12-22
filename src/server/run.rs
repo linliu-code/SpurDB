@@ -49,6 +49,9 @@ pub(super) fn with_lineage(
             a => a.strip_prefix("--conf=").map(|v| ("--conf", v)),
         };
         if let Some((flag, kv)) = conf {
+            if connects_remotely(flag, kv) {
+                return Err(shared_session(kv));
+            }
             if let Some(l) = kv.strip_prefix("spark.extraListeners=") {
                 listeners.extend(l.split(',').map(str::to_string));
             } else if kv.starts_with("spark.openlineage.") {
@@ -57,6 +60,16 @@ pub(super) fn with_lineage(
                 kept.extend([flag.to_string(), kv.to_string()]);
             }
             continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if matches!(flag, "--remote" | "--master") {
+            let value = inline.or_else(|| it.as_slice().first().map(String::as_str));
+            if connects_remotely(flag, value.unwrap_or_default()) {
+                return Err(shared_session(arg));
+            }
         }
         kept.push(arg.clone());
         if !arg.starts_with('-') {
@@ -121,11 +134,39 @@ fn parse_traceparent(tp: &str) -> Result<(String, String), String> {
     }
 }
 
+pub(super) fn refuse_spark_connect_env(spark_remote: Option<&str>) -> Result<(), String> {
+    match spark_remote {
+        Some(r) if !r.is_empty() => Err(shared_session(&format!("SPARK_REMOTE={r}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Every commit in a shared application carries its app id, so the revert would claim them all.
+fn shared_session(what: &str) -> String {
+    format!(
+        "{what} runs on a shared Spark Connect server; spurdb run needs its own Spark application"
+    )
+}
+
+fn connects_remotely(flag: &str, value: &str) -> bool {
+    let kv = |k: &str| value.strip_prefix(k).and_then(|v| v.strip_prefix('='));
+    match flag {
+        "--remote" => true,
+        "--master" => value.starts_with("sc://"),
+        _ => {
+            kv("spark.remote").is_some()
+                || kv("spark.master").is_some_and(|m| m.starts_with("sc://"))
+                || kv("spark.api.mode").is_some_and(|m| m.eq_ignore_ascii_case("connect"))
+        }
+    }
+}
+
 /// Runs the command with lineage on and exits with its status.
 pub(super) fn run(command: &[String]) -> Result<std::process::ExitStatus, String> {
     let url =
         std::env::var("SPURDB_LINEAGE_URL").unwrap_or_else(|_| "http://127.0.0.1:4318".into());
     let tp = std::env::var("TRACEPARENT").ok();
+    refuse_spark_connect_env(std::env::var("SPARK_REMOTE").ok().as_deref())?;
     let argv = with_lineage(command, tp.as_deref(), &url)?;
     std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -276,6 +317,39 @@ mod tests {
             &out[out.len() - tail.len() - 3..out.len() - tail.len()],
             &args(&["--master", "local", "--verbose"])[..]
         );
+    }
+
+    #[test]
+    fn a_shared_spark_connect_session_is_refused() {
+        for cmd in [
+            &["pyspark", "--remote", "sc://host:15002"][..],
+            &["spark-submit", "--remote=sc://host", "job.py"],
+            &["spark-submit", "--master", "sc://host", "job.py"],
+            &["spark-submit", "--master=sc://host", "job.py"],
+            &["spark-submit", "--conf", "spark.remote=sc://host", "job.py"],
+            &["spark-submit", "-c", "spark.master=sc://host", "job.py"],
+            &["spark-submit", "--conf=spark.api.mode=connect", "job.py"],
+        ] {
+            let err = with_lineage(&args(cmd), Some(TP), "http://h:1").unwrap_err();
+            assert!(err.contains("Spark Connect"), "{cmd:?}: {err}");
+        }
+        for env in [Some("sc://host"), Some("")] {
+            assert_eq!(
+                refuse_spark_connect_env(env).is_err(),
+                env != Some(""),
+                "{env:?}"
+            );
+        }
+        assert!(refuse_spark_connect_env(None).is_ok());
+        let local = args(&[
+            "spark-submit",
+            "--master",
+            "local[2]",
+            "job.py",
+            "--remote",
+            "x",
+        ]);
+        assert!(with_lineage(&local, Some(TP), "http://h:1").is_ok());
     }
 
     #[test]
