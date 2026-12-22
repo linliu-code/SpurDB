@@ -167,13 +167,8 @@ pub(super) fn refuse_spark_connect_outside_argv(
         .map(PathBuf::from)
         .or_else(|| set("SPARK_HOME").map(|h| Path::new(&h).join("conf")))
         .or_else(|| {
-            let program = Path::new(command.first()?);
-            Some(
-                program
-                    .parent()
-                    .filter(|d| !d.as_os_str().is_empty())?
-                    .join("../conf"),
-            )
+            let program = locate(command.first()?, env("PATH").as_deref())?;
+            Some(program.parent()?.join("../conf"))
         });
     files.extend(conf_dir.map(|d| d.join("spark-defaults.conf")));
     for file in files {
@@ -544,6 +539,13 @@ mod tests {
         let path = std::env::join_paths([dir.join("missing"), bin]).unwrap();
         let found = locate("spark-submit", path.to_str()).unwrap();
         assert_eq!(found, home.join("bin/spark-submit").canonicalize().unwrap());
+        let defaults = found.parent().unwrap().join("../conf/spark-defaults.conf");
+        let refused = refuse_spark_connect_outside_argv(
+            &args(&["spark-submit", "job.py"]),
+            |k| (k == "PATH").then(|| path.to_str().unwrap().to_string()),
+            |p| (p == defaults).then(|| "spark.remote sc://shared".to_string()),
+        );
+        assert!(refused.is_err(), "{refused:?}");
         assert_eq!(
             locate("/x/spark-submit", None),
             Some("/x/spark-submit".into())
