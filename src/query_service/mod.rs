@@ -10,5 +10,6 @@ pub mod execution_limits;
 pub mod flight_sql_service;
 pub mod metrics;
 pub mod sql_policy;
+mod views;
 
 pub use engine::{BatchStream, QueryEngine, QueryResult, ReadError};

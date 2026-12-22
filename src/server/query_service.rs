@@ -11,6 +11,7 @@ use crate::dashboard::{AppState, Prices, ReadClient};
 use crate::query_service::duckdb_engine::{DuckDbEngine, Source};
 use crate::query_service::execution_limits::Limits;
 use crate::query_service::flight_sql_service::ReadService;
+use crate::query_service::sql_policy::Views;
 use iceberg::{NamespaceIdent, TableIdent};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -37,6 +38,7 @@ pub async fn prepare(
         .await?
         .with_timeout(ui.read_timeout);
     let prices = Prices::load(ui.model_prices.as_deref())?;
+    let views = Views::new(&prices)?;
     let state = AppState::new(Arc::new(read), Arc::new(prices));
     let source = match cfg.source {
         ReadSource::Iceberg(ice) => {
@@ -58,7 +60,7 @@ pub async fn prepare(
         max_rows: cfg.max_rows,
         max_concurrent: cfg.max_concurrent,
     };
-    let service = ReadService::new(engine, limits);
+    let service = ReadService::new(engine, limits).with_views(views);
     let http = vec![
         (
             read_metrics,

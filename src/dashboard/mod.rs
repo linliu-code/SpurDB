@@ -7,7 +7,6 @@ pub mod api;
 pub mod assets;
 pub mod client;
 pub mod config;
-pub mod cost;
 pub mod errors;
 pub mod json;
 pub mod params;
@@ -27,8 +26,8 @@ use axum::Router;
 use metrics::{counter, histogram};
 
 use crate::common::telemetry::names;
+pub use crate::pricing::Prices;
 pub use client::ReadClient;
-pub use cost::Prices;
 pub use errors::UiError;
 
 #[async_trait::async_trait]

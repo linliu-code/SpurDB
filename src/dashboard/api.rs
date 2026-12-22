@@ -12,12 +12,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::cost::{cost, Part};
 use super::errors::UiError;
 use super::json::{rows, Row};
 use super::params::{now, rfc3339, Cursor, Level, RawQuery, TimeRange};
 use super::sql::{self, Group, PAGE};
 use super::AppState;
+use crate::pricing::{cost, Part};
 
 type ListResult = Result<Json<Value>, UiError>;
 
@@ -111,7 +111,7 @@ fn key_cost(
     key: &str,
     provided: Option<f64>,
     parts: &[Part],
-    prices: &super::cost::Prices,
+    prices: &crate::pricing::Prices,
 ) -> (Option<f64>, bool, bool) {
     if key.contains('\0') {
         return (provided, false, true);
@@ -303,7 +303,7 @@ fn cell(row: Option<&Row>, col: &str) -> Value {
 fn lower_bound(
     provided: Option<f64>,
     m: &Part,
-    prices: &super::cost::Prices,
+    prices: &crate::pricing::Prices,
 ) -> (Option<f64>, bool, bool) {
     if m.input.is_none() && m.output.is_none() {
         return (provided, false, false);
@@ -325,7 +325,7 @@ fn part_of(m: &Row) -> Part {
 fn group_lower_bound(
     provided: Option<f64>,
     parts: &[Part],
-    prices: &super::cost::Prices,
+    prices: &crate::pricing::Prices,
 ) -> (Option<f64>, bool, bool) {
     let (mut total, mut est, mut partial) = (provided, false, false);
     for m in parts {
@@ -339,13 +339,13 @@ fn group_lower_bound(
     (total, est, partial)
 }
 
-fn cost_tile(provided: Option<f64>, models: &[Row], prices: &super::cost::Prices) -> Value {
+fn cost_tile(provided: Option<f64>, models: &[Row], prices: &crate::pricing::Prices) -> Value {
     let parts: Vec<Part> = models.iter().map(part_of).collect();
     let (total, est, partial) = group_lower_bound(provided, &parts, prices);
     json!({ "cost_total": total, "cost_estimated": est, "cost_partial": partial })
 }
 
-fn cost_chart(models: &[Row], prices: &super::cost::Prices) -> Value {
+fn cost_chart(models: &[Row], prices: &crate::pricing::Prices) -> Value {
     let mut out: Vec<(Option<f64>, bool, bool, String)> = models
         .iter()
         .filter_map(|m| {

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::cost::{cost, Prices};
+use crate::pricing::{cost, Prices};
 
 #[cfg_attr(test, derive(Serialize))]
 pub struct Node {

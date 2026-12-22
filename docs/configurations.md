@@ -158,7 +158,7 @@ The dashboard runs with the query service, has no sign-in and works over plain H
 | Variable | Default | Description |
 |---|---|---|
 | `SPURDB_DASHBOARD_QUERY_TIMEOUT_MS` | `75000` | Timeout for dashboard queries. Keep it above `SPURDB_QUERY_TIMEOUT_MS` so the query service reports its timeout first |
-| `SPURDB_DASHBOARD_MODEL_PRICES` | built-in price list | Path to a TOML file of model prices (USD per input and output token), used to estimate cost for spans that carry none. It replaces the built-in list. See the [format](../src/dashboard/model-prices.toml) |
+| `SPURDB_DASHBOARD_MODEL_PRICES` | built-in price list | Path to a TOML file of model prices (USD per input and output token), used to estimate cost for spans that carry none. It replaces the built-in list. See the [format](../src/pricing/model-prices.toml) |
 
 ## Logging and telemetry
 

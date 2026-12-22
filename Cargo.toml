@@ -27,7 +27,7 @@ profile = ["dep:pprof"]
 # See src/common/alloc.rs and docs/configurations.md.
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # ADBC (Flight SQL) read interface. Engine-free: builds without DuckDB.
-read = ["dep:arrow-flight", "dep:tonic", "dep:sqlparser"]
+read = ["dep:arrow-flight", "dep:tonic", "dep:sqlparser", "dep:toml"]
 # OTLP/gRPC trace exports alongside the HTTP endpoint.
 grpc = ["dep:tonic", "dep:prost-types", "opentelemetry-proto/gen-tonic"]
 # DuckDB as the read engine, linked against DuckDB's own release build instead of
@@ -38,7 +38,7 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 # Internal; consumers only see the Flight SQL interface.
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
-dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
+dashboard = ["read", "dep:rust-embed", "dep:mime_guess"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
 test-util = []

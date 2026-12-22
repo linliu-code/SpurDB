@@ -33,12 +33,13 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::execution_limits::{run, Gate, LimitError, Limits};
 use super::metrics::{record_query, record_rows};
-use super::sql_policy::{looks_like_explain, validate, Checked};
+use super::sql_policy::{looks_like_explain, validate, Checked, Views};
 use super::{BatchStream, QueryEngine, QueryResult, ReadError};
 
 pub struct ReadService {
     engine: Arc<dyn QueryEngine>,
     gate: Arc<Gate>,
+    views: Arc<Views>,
 }
 
 /// Dashboard clients match on this text to retry.
@@ -253,7 +254,14 @@ impl ReadService {
         Self {
             engine,
             gate: Arc::new(Gate::new(limits)),
+            views: Arc::new(Views::default()),
         }
+    }
+
+    /// Views priced from a loaded list rather than the embedded one.
+    pub fn with_views(mut self, views: Views) -> Self {
+        self.views = Arc::new(views);
+        self
     }
 
     /// Permits held, not DuckDB threads, which can outlive a timeout briefly.
@@ -267,7 +275,7 @@ impl ReadService {
     }
 
     async fn planned_schema(&self, sql: &str) -> Result<SchemaRef, (&'static str, ReadError)> {
-        let checked = validate(sql).map_err(|e| (kind_of_sql(sql), e))?;
+        let checked = validate(sql, &self.views).map_err(|e| (kind_of_sql(sql), e))?;
         let kind = kind_of(&checked);
         let _permit = self.gate.admit().map_err(|e| (kind, e.into()))?;
         let timeout = self.gate.limits().timeout;
@@ -545,7 +553,7 @@ impl FlightSqlService for ReadService {
         let sql = std::str::from_utf8(&ticket.statement_handle)
             .map_err(|_| bad_request(QUERY, started, "statement handle is not UTF-8"))?;
         // A ticket is client bytes: validate again.
-        let checked = validate(sql).map_err(|e| fail(kind_of_sql(sql), started, e))?;
+        let checked = validate(sql, &self.views).map_err(|e| fail(kind_of_sql(sql), started, e))?;
         let mut call = Call::new(kind_of(&checked), started);
         let permit = self.gate.admit().map_err(|e| call.fail(e.into()))?;
         let engine = &self.engine;

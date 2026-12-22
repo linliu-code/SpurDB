@@ -1224,6 +1224,33 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_in_a_view_price_pattern_is_a_literal_not_a_path() {
+        let views = crate::query_service::sql_policy::Views::new(
+            &crate::pricing::Prices::from_toml(
+                "version = \"t\"\n[[model]]\nmatch = \"acme/model*\"\ninput_per_token = 1.0\noutput_per_token = 1.0\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sql = match crate::query_service::sql_policy::validate(
+            "EXPLAIN SELECT * FROM llm_calls",
+            &views,
+        ) {
+            Ok(crate::query_service::sql_policy::Checked::Explain(s)) => s,
+            other => panic!("{other:?}"),
+        };
+        let plan = "│ starts_with(lm, 'acme/model') │";
+        assert_eq!(
+            redacted_for(plan, &sql).expect("a known literal"),
+            "│ starts_with(lm, 'acme/model') │"
+        );
+        assert!(
+            redacted_for(plan, "SELECT 1").is_err(),
+            "the same text from nowhere is refused"
+        );
+    }
+
+    #[test]
     fn redact_fails_closed_on_anything_it_could_not_rewrite() {
         for plan in [
             format!("│ {} │\n│ {} │", &LOC[..10], &LOC[10..]),

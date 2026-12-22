@@ -7,9 +7,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::errors::UiError;
-
-const EMBEDDED: &str = include_str!("model-prices.toml");
+const EMBEDDED: &str = include_str!("pricing/model-prices.toml");
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Entry {
@@ -28,6 +26,17 @@ struct File {
     model: Vec<Entry>,
 }
 
+#[derive(Debug)]
+pub struct PricesError(String);
+
+impl std::fmt::Display for PricesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PricesError {}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prices {
     entries: Vec<Entry>,
@@ -40,24 +49,23 @@ impl Default for Prices {
 }
 
 impl Prices {
-    pub fn load(override_path: Option<&Path>) -> Result<Self, UiError> {
-        match override_path {
-            None => Ok(Self::default()),
-            Some(p) => {
-                let text = std::fs::read_to_string(p).map_err(|e| {
-                    UiError::Internal(format!(
-                        "SPURDB_DASHBOARD_MODEL_PRICES {}: {e}",
-                        p.display()
-                    ))
-                })?;
-                Self::parse(&text).map_err(|e| {
-                    UiError::Internal(format!(
-                        "SPURDB_DASHBOARD_MODEL_PRICES {}: {e}",
-                        p.display()
-                    ))
-                })
-            }
-        }
+    pub fn load(override_path: Option<&Path>) -> Result<Self, PricesError> {
+        let Some(p) = override_path else {
+            return Ok(Self::default());
+        };
+        let bad = |e: String| {
+            PricesError(format!(
+                "SPURDB_DASHBOARD_MODEL_PRICES {}: {e}",
+                p.display()
+            ))
+        };
+        let text = std::fs::read_to_string(p).map_err(|e| bad(e.to_string()))?;
+        Self::parse(&text).map_err(bad)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        Self::parse(text)
     }
 
     fn parse(text: &str) -> Result<Self, String> {
@@ -77,6 +85,13 @@ impl Prices {
             }
         }
         Ok(Self { entries: f.model })
+    }
+
+    /// `(pattern, input, output)` in file order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, f64, f64)> {
+        self.entries
+            .iter()
+            .map(|e| (e.pattern.as_str(), e.input_per_token, e.output_per_token))
     }
 
     /// `(input, output)` per token; the longest matching pattern wins.
@@ -227,10 +242,7 @@ output_per_token = 5.0
         for (name, body) in cases {
             let path = dir.join(name);
             std::fs::write(&path, body).unwrap();
-            assert!(
-                matches!(Prices::load(Some(&path)), Err(UiError::Internal(_))),
-                "{name}"
-            );
+            assert!(Prices::load(Some(&path)).is_err(), "{name}");
         }
         assert!(Prices::load(Some(&dir.join("missing.toml"))).is_err());
         let good = dir.join("good.toml");

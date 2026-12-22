@@ -24,6 +24,11 @@ pub mod dashboard;
 pub(crate) mod dashboard;
 
 #[cfg(all(feature = "read", feature = "test-util"))]
+pub mod pricing;
+#[cfg(all(feature = "read", not(feature = "test-util")))]
+pub(crate) mod pricing;
+
+#[cfg(all(feature = "read", feature = "test-util"))]
 pub mod query_service;
 #[cfg(all(feature = "read", not(feature = "test-util")))]
 pub(crate) mod query_service;

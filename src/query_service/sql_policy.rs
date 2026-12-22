@@ -1,7 +1,7 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engine-independent read gate: SELECT-only over `traces` and `traces_latest`.
+//! Engine-independent read gate: SELECT-only over `traces`, `traces_latest` and the views.
 //! The only write guard: DuckDB can write inside the table's location.
 //! Never import `query_service::duckdb_engine` from here.
 
@@ -17,7 +17,9 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
+use super::views;
 use super::ReadError;
+use crate::pricing::Prices;
 
 // The consumer contract (docs/configurations.md); extend deliberately.
 const ALLOWED_FUNCTIONS: &[&str] = &[
@@ -95,11 +97,61 @@ fn traces_query() -> Query {
 /// at-least-once, so `traces` keeps every retry). `start_time` is in the window
 /// key so time filters still reach the scan: without it DuckDB scanned 10x the
 /// rows for a one-day filter over 20 days. A span's retries share its start time.
+const LATEST: &str = "SELECT * FROM traces QUALIFY row_number() \
+     OVER (PARTITION BY trace_id, span_id, start_time ORDER BY written_at DESC) = 1";
+
 fn latest_query() -> Query {
-    parse_query(
-        "SELECT * FROM traces QUALIFY row_number() \
-         OVER (PARTITION BY trace_id, span_id, start_time ORDER BY written_at DESC) = 1",
-    )
+    parse_query(LATEST)
+}
+
+/// The view bodies, written once at startup with the price list inlined.
+#[derive(Debug, Clone)]
+pub struct Views(Vec<(&'static str, Query)>);
+
+impl Views {
+    pub fn new(prices: &Prices) -> Result<Self, ReadError> {
+        views::bodies(&format!("({LATEST})"), prices)
+            .into_iter()
+            .map(|(name, body)| {
+                let inner = body
+                    .strip_prefix('(')
+                    .and_then(|b| b.strip_suffix(')'))
+                    .unwrap_or(&body);
+                let mut statements = Parser::parse_sql(&GenericDialect {}, inner)
+                    .map_err(|e| ReadError::Internal(format!("view {name}: {e}")))?;
+                match statements.pop() {
+                    // A price pattern that does not round-trip would fail every query, so fail here.
+                    Some(Statement::Query(q)) if statements.is_empty() => {
+                        reserialize(&Statement::Query(q.clone())).map_err(|_| {
+                            ReadError::Internal(format!(
+                                "view {name}: a price pattern does not survive SQL quoting"
+                            ))
+                        })?;
+                        Ok((name, *q))
+                    }
+                    _ => Err(ReadError::Internal(format!("view {name} is not one query"))),
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    fn get(&self, name: &str) -> Option<&Query> {
+        self.0
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, q)| q)
+    }
+}
+
+impl Default for Views {
+    fn default() -> Self {
+        Self::new(&Prices::default()).expect("views over the embedded price list parse")
+    }
+}
+
+fn reserved(name: &str) -> bool {
+    name == "traces" || name == "traces_latest" || views::NAMES.contains(&name)
 }
 
 fn parse_query(sql: &str) -> Query {
@@ -111,21 +163,22 @@ fn parse_query(sql: &str) -> Query {
     }
 }
 
-struct Scoper {
+struct Scoper<'a> {
     // An unscoped CTE name binds unfiltered.
     scopes: Vec<HashSet<String>>,
     pending_withs: Vec<Option<With>>,
     traces_query: Query,
     latest_query: Query,
+    views: &'a Views,
 }
 
-impl Scoper {
+impl Scoper<'_> {
     fn cte_in_scope(&self, name: &str) -> bool {
         self.scopes.iter().any(|frame| frame.contains(name))
     }
 }
 
-impl VisitorMut for Scoper {
+impl VisitorMut for Scoper<'_> {
     type Break = ReadError;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
@@ -171,7 +224,7 @@ impl VisitorMut for Scoper {
                     ));
                 }
                 let name = cte.alias.name.value.to_ascii_lowercase();
-                if name == "traces" || name == "traces_latest" {
+                if reserved(&name) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "a CTE cannot be named {name}"
                     )));
@@ -304,6 +357,26 @@ impl VisitorMut for Scoper {
                         alias: Some(table_alias),
                         sample: None,
                     };
+                } else if let Some(body) = self.views.get(&ident.value) {
+                    if !with_hints.is_empty()
+                        || version.is_some()
+                        || *with_ordinality
+                        || !partitions.is_empty()
+                        || json_path.is_some()
+                        || sample.is_some()
+                        || !index_hints.is_empty()
+                    {
+                        return ControlFlow::Break(ReadError::Rejected(format!(
+                            "unsupported modifiers on a view: {name}"
+                        )));
+                    }
+                    let table_alias = alias.clone().unwrap_or_else(|| traces_alias(&ident.value));
+                    *table_factor = TableFactor::Derived {
+                        lateral: false,
+                        subquery: Box::new(body.clone()),
+                        alias: Some(table_alias),
+                        sample: None,
+                    };
                 } else if !self.cte_in_scope(&ident.value.to_ascii_lowercase()) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "unknown relation: {name}"
@@ -328,8 +401,8 @@ pub enum Checked {
     Explain(String),
 }
 
-/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` expanded.
-pub fn validate(sql: &str) -> Result<Checked, ReadError> {
+/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` and the views expanded.
+pub fn validate(sql: &str, views: &Views) -> Result<Checked, ReadError> {
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|e| ReadError::InvalidQuery(e.to_string()))?;
     if statements.len() != 1 {
@@ -339,7 +412,7 @@ pub fn validate(sql: &str) -> Result<Checked, ReadError> {
         )));
     }
     match statements.into_iter().next().expect("checked len == 1") {
-        Statement::Query(query) => scope(query).map(Checked::Query),
+        Statement::Query(query) => scope(query, views).map(Checked::Query),
         // Exhaustive, so a new EXPLAIN field fails to compile.
         Statement::Explain {
             describe_alias: DescribeAlias::Explain,
@@ -351,7 +424,7 @@ pub fn validate(sql: &str) -> Result<Checked, ReadError> {
             format: None,
             options: None,
         } => match *statement {
-            Statement::Query(query) => scope(query).map(Checked::Explain),
+            Statement::Query(query) => scope(query, views).map(Checked::Explain),
             other => Err(ReadError::Rejected(format!(
                 "only EXPLAIN of a SELECT is allowed, got: {other}"
             ))),
@@ -374,7 +447,7 @@ pub fn looks_like_explain(sql: &str) -> bool {
 
 #[cfg(any(test, feature = "test-util"))]
 pub fn validate_and_scope(sql: &str) -> Result<String, ReadError> {
-    match validate(sql)? {
+    match validate(sql, &Views::default())? {
         Checked::Query(scoped) => Ok(scoped),
         Checked::Explain(_) => Err(ReadError::Rejected(
             "only SELECT queries are allowed here".to_string(),
@@ -382,12 +455,13 @@ pub fn validate_and_scope(sql: &str) -> Result<String, ReadError> {
     }
 }
 
-fn scope(mut query: Box<Query>) -> Result<String, ReadError> {
+fn scope(mut query: Box<Query>, views: &Views) -> Result<String, ReadError> {
     let mut scoper = Scoper {
         scopes: Vec::new(),
         pending_withs: Vec::new(),
         traces_query: traces_query(),
         latest_query: latest_query(),
+        views,
     };
     if let ControlFlow::Break(err) = VisitMut::visit(query.as_mut(), &mut scoper) {
         return Err(err);
@@ -422,7 +496,7 @@ fn reserialize(statement: &Statement) -> Result<String, ReadError> {
 mod tests {
     use super::{
         looks_like_explain, reserialize, string_literals, validate, validate_and_scope, Checked,
-        ReadError,
+        ReadError, Views,
     };
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
@@ -452,7 +526,7 @@ mod tests {
             "WITH e AS (SELECT * FROM traces) SELECT * FROM e",
             "(SELECT * FROM traces)",
         ] {
-            let checked = validate(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let checked = validate(sql, &Views::default()).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert_eq!(
                 matches!(checked, Checked::Explain(_)),
                 looks_like_explain(sql),
@@ -742,7 +816,7 @@ mod tests {
     }
 
     fn explained(sql: &str) -> String {
-        match validate(sql) {
+        match validate(sql, &Views::default()) {
             Ok(Checked::Explain(inner)) => inner,
             other => panic!("{sql}: want Explain, got {other:?}"),
         }
@@ -755,7 +829,7 @@ mod tests {
         assert!(!inner.to_uppercase().contains("EXPLAIN"), "{inner}");
         assert_eq!(inner, ok("SELECT * FROM traces"));
         assert_eq!(
-            validate("SELECT * FROM traces").unwrap(),
+            validate("SELECT * FROM traces", &Views::default()).unwrap(),
             Checked::Query(inner)
         );
     }
@@ -780,7 +854,10 @@ mod tests {
             "EXPLAIN SELECT * FROM other_table",
             "EXPLAIN SELECT 1 FROM traces; SELECT 2",
         ] {
-            assert!(validate(sql).is_err(), "must reject: {sql}");
+            assert!(
+                validate(sql, &Views::default()).is_err(),
+                "must reject: {sql}"
+            );
         }
     }
 
@@ -817,6 +894,59 @@ mod tests {
         rejected("WITH traces_latest AS (SELECT 1) SELECT * FROM traces_latest");
         rejected("SELECT * FROM main.traces_latest");
         rejected("SELECT * FROM traces_latest TABLESAMPLE (10 PERCENT)");
+    }
+
+    const VIEWS: [&str; 5] = ["llm_calls", "tool_calls", "errors", "sessions", "turns"];
+
+    #[test]
+    fn each_view_expands_to_one_scan_of_the_newest_rows_with_no_cte() {
+        for v in VIEWS {
+            let out = ok(&format!("SELECT * FROM {v}"));
+            assert_eq!(out.matches("FROM traces").count(), 1, "{v}: {out}");
+            assert!(
+                out.contains("PARTITION BY trace_id, span_id, start_time ORDER BY written_at DESC"),
+                "{v} reads traces_latest: {out}"
+            );
+            assert!(!out.to_uppercase().contains("WITH "), "{v}: {out}");
+            assert!(
+                out.ends_with(&format!(") {v}")),
+                "{v} keeps its name: {out}"
+            );
+            ok(&format!("SELECT count(*) FROM {} x", v.to_uppercase()));
+        }
+    }
+
+    #[test]
+    fn views_cannot_be_shadowed_qualified_or_sampled() {
+        for v in VIEWS {
+            rejected(&format!("WITH {v} AS (SELECT 1) SELECT * FROM {v}"));
+            rejected(&format!("SELECT * FROM main.{v}"));
+            rejected(&format!("SELECT * FROM {v} TABLESAMPLE (10 PERCENT)"));
+        }
+    }
+
+    #[test]
+    fn a_price_pattern_that_cannot_round_trip_fails_at_startup() {
+        let prices = crate::pricing::Prices::from_toml(
+            "version = \"t\"\n[[model]]\nmatch = \"a\\\\'b\"\ninput_per_token = 1.0\noutput_per_token = 1.0\n",
+        )
+        .unwrap();
+        assert!(Views::new(&prices).is_err());
+    }
+
+    #[test]
+    fn view_bodies_are_not_held_to_the_user_allowlist() {
+        // The tool_calls body uses list_contains, which user SQL may not call.
+        ok("SELECT * FROM tool_calls");
+        rejected("SELECT list_contains([1], 1) FROM traces");
+    }
+
+    #[test]
+    fn root_detection_does_not_rest_on_a_null_parent() {
+        for v in ["turns", "sessions"] {
+            let out = ok(&format!("SELECT * FROM {v}"));
+            assert!(out.contains("concat('t-', trace_id)"), "{v}: {out}");
+        }
     }
 
     #[test]
