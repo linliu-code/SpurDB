@@ -109,7 +109,8 @@ pub(super) fn with_lineage(
 
 /// spark-submit's options without a value; every other option takes one.
 fn takes_value(arg: &str) -> bool {
-    const FLAGS: [&str; 8] = [
+    const FLAGS: [&str; 9] = [
+        "--load-spark-defaults",
         "--verbose",
         "-v",
         "--version",
@@ -177,20 +178,54 @@ pub(super) fn refuse_spark_connect_outside_argv(
     files.extend(conf_dir.map(|d| d.join("spark-defaults.conf")));
     for file in files {
         let Some(text) = read(&file) else { continue };
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('#') {
-                continue;
-            }
-            let (k, v) = line
-                .split_once(|c: char| c == '=' || c.is_whitespace())
-                .unwrap_or((line, ""));
-            let kv = format!("{}={}", k.trim(), v.trim());
+        for (k, v) in properties(&text) {
+            let kv = format!("{k}={v}");
             if connects_remotely("--conf", &kv) {
                 return Err(shared_session(&format!("{kv} in {}", file.display())));
             }
         }
     }
     Ok(())
+}
+
+/// java.util.Properties lines, as Spark reads them: `k v`, `k=v`, `k:v`, `\\` continues a line.
+fn properties(text: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let mut logical = String::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if logical.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+            continue;
+        }
+        let trailing = line.len() - line.trim_end_matches('\\').len();
+        if trailing % 2 == 1 {
+            logical.push_str(&line[..line.len() - 1]);
+            continue;
+        }
+        logical.push_str(line);
+        let entry = std::mem::take(&mut logical);
+        let end = entry
+            .find(|c: char| c == '=' || c == ':' || c.is_whitespace())
+            .unwrap_or(entry.len());
+        let (k, rest) = entry.split_at(end);
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim();
+        if !k.is_empty() {
+            out.push((k.to_string(), rest.to_string()));
+        }
+    }
+    out
+}
+
+/// The launcher's real path, so its `../conf` is Spark's even through a symlink on PATH.
+fn locate(program: &str, path: Option<&str>) -> Option<PathBuf> {
+    if program.contains('/') {
+        return Some(program.into());
+    }
+    std::env::split_paths(path?)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
 }
 
 /// Every commit in a shared application carries its app id, so the revert would claim them all.
@@ -463,6 +498,26 @@ mod tests {
             &[("/opt/spark/bin/../conf/spark-defaults.conf", defaults)]
         )
         .is_err());
+        for text in [
+            "spark.master = sc://h",
+            "spark.api.mode : connect",
+            "spark.remote:sc://h",
+            "  spark.master \\\n    sc://h",
+        ] {
+            assert!(
+                check(&props, &[], &[("/p.conf", text)]).is_err(),
+                "{text:?}"
+            );
+        }
+        assert!(check(&props, &[], &[("/p.conf", "! spark.remote sc://h")]).is_ok());
+        let spark4 = [
+            "spark-submit",
+            "--load-spark-defaults",
+            "--properties-file",
+            "/p.conf",
+            "job.py",
+        ];
+        assert!(check(&spark4, &[], &[("/p.conf", defaults)]).is_err());
         let late = [
             "spark-submit",
             "--master",
@@ -474,6 +529,27 @@ mod tests {
         assert!(check(&late, &[], &[("/p.conf", defaults)]).is_err());
         let after_app = ["spark-submit", "job.py", "--properties-file", "/p.conf"];
         assert!(check(&after_app, &[], &[("/p.conf", defaults)]).is_ok());
+    }
+
+    #[test]
+    fn a_launcher_found_on_path_is_located_through_its_symlink() {
+        let dir = std::env::temp_dir().join(format!("spurdb-run-{}", std::process::id()));
+        let (home, bin) = (dir.join("spark"), dir.join("bin"));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(home.join("bin/spark-submit"), "").unwrap();
+        let _ = std::fs::remove_file(bin.join("spark-submit"));
+        std::os::unix::fs::symlink(home.join("bin/spark-submit"), bin.join("spark-submit"))
+            .unwrap();
+        let path = std::env::join_paths([dir.join("missing"), bin]).unwrap();
+        let found = locate("spark-submit", path.to_str()).unwrap();
+        assert_eq!(found, home.join("bin/spark-submit").canonicalize().unwrap());
+        assert_eq!(
+            locate("/x/spark-submit", None),
+            Some("/x/spark-submit".into())
+        );
+        assert_eq!(locate("spark-submit", None), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
