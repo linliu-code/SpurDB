@@ -4,6 +4,8 @@
 //! `spurdb run -- <command>`: runs a data job an agent started, with OpenLineage pointed at
 //! SpurDB and the agent's tool call as the parent run. See docs/storage-and-data-models.md#agent-write-lineage.
 
+use std::path::{Path, PathBuf};
+
 use crate::writer::lineage::NAMESPACE;
 
 const SPARK: [&str; 4] = ["spark-submit", "spark-sql", "pyspark", "spark-shell"];
@@ -134,11 +136,61 @@ fn parse_traceparent(tp: &str) -> Result<(String, String), String> {
     }
 }
 
-pub(super) fn refuse_spark_connect_env(spark_remote: Option<&str>) -> Result<(), String> {
-    match spark_remote {
-        Some(r) if !r.is_empty() => Err(shared_session(&format!("SPARK_REMOTE={r}"))),
-        _ => Ok(()),
+/// Spark also reads the master and mode from its environment and properties files.
+pub(super) fn refuse_spark_connect_outside_argv(
+    command: &[String],
+    env: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Result<(), String> {
+    let set = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(r) = set("SPARK_REMOTE") {
+        return Err(shared_session(&format!("SPARK_REMOTE={r}")));
     }
+    if let Some(m) = set("MASTER").filter(|m| m.starts_with("sc://")) {
+        return Err(shared_session(&format!("MASTER={m}")));
+    }
+    let mut files = vec![];
+    let mut it = command.iter().skip(1);
+    while let Some(arg) = it.next() {
+        if arg == "--properties-file" {
+            files.extend(it.next().map(PathBuf::from));
+        } else if let Some(f) = arg.strip_prefix("--properties-file=") {
+            files.push(f.into());
+        } else if !arg.starts_with('-') {
+            break;
+        } else if takes_value(arg) {
+            it.next();
+        }
+    }
+    let conf_dir = set("SPARK_CONF_DIR")
+        .map(PathBuf::from)
+        .or_else(|| set("SPARK_HOME").map(|h| Path::new(&h).join("conf")))
+        .or_else(|| {
+            let program = Path::new(command.first()?);
+            Some(
+                program
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())?
+                    .join("../conf"),
+            )
+        });
+    files.extend(conf_dir.map(|d| d.join("spark-defaults.conf")));
+    for file in files {
+        let Some(text) = read(&file) else { continue };
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line
+                .split_once(|c: char| c == '=' || c.is_whitespace())
+                .unwrap_or((line, ""));
+            let kv = format!("{}={}", k.trim(), v.trim());
+            if connects_remotely("--conf", &kv) {
+                return Err(shared_session(&format!("{kv} in {}", file.display())));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every commit in a shared application carries its app id, so the revert would claim them all.
@@ -166,7 +218,11 @@ pub(super) fn run(command: &[String]) -> Result<std::process::ExitStatus, String
     let url =
         std::env::var("SPURDB_LINEAGE_URL").unwrap_or_else(|_| "http://127.0.0.1:4318".into());
     let tp = std::env::var("TRACEPARENT").ok();
-    refuse_spark_connect_env(std::env::var("SPARK_REMOTE").ok().as_deref())?;
+    refuse_spark_connect_outside_argv(
+        command,
+        |k| std::env::var(k).ok(),
+        |p| std::fs::read_to_string(p).ok(),
+    )?;
     let argv = with_lineage(command, tp.as_deref(), &url)?;
     std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -333,14 +389,6 @@ mod tests {
             let err = with_lineage(&args(cmd), Some(TP), "http://h:1").unwrap_err();
             assert!(err.contains("Spark Connect"), "{cmd:?}: {err}");
         }
-        for env in [Some("sc://host"), Some("")] {
-            assert_eq!(
-                refuse_spark_connect_env(env).is_err(),
-                env != Some(""),
-                "{env:?}"
-            );
-        }
-        assert!(refuse_spark_connect_env(None).is_ok());
         let local = args(&[
             "spark-submit",
             "--master",
@@ -350,6 +398,82 @@ mod tests {
             "x",
         ]);
         assert!(with_lineage(&local, Some(TP), "http://h:1").is_ok());
+    }
+
+    #[test]
+    fn spark_connect_set_outside_the_command_line_is_refused() {
+        use std::collections::HashMap;
+        let check = |cmd: &[&str], env: &[(&str, &str)], files: &[(&str, &str)]| {
+            let env: HashMap<_, _> = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let files: HashMap<_, _> = files
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            refuse_spark_connect_outside_argv(
+                &args(cmd),
+                |k| env.get(k).cloned(),
+                |p| files.get(p.to_str()?).cloned(),
+            )
+        };
+        let job = ["spark-submit", "job.py"];
+        assert!(check(&job, &[], &[]).is_ok());
+        assert!(check(&job, &[("SPARK_REMOTE", "")], &[]).is_ok());
+        assert!(check(&job, &[("SPARK_REMOTE", "sc://h")], &[]).is_err());
+        assert!(check(&job, &[("MASTER", "sc://h")], &[]).is_err());
+        assert!(check(&job, &[("MASTER", "local[2]")], &[]).is_ok());
+        let props = ["spark-submit", "--properties-file", "/p.conf", "job.py"];
+        let props_eq = ["spark-submit", "--properties-file=/p.conf", "job.py"];
+        for text in [
+            "spark.remote sc://shared:15002",
+            "# comment\nspark.api.mode   connect",
+            "spark.master=sc://shared",
+        ] {
+            assert!(check(&props, &[], &[("/p.conf", text)]).is_err(), "{text}");
+            assert!(
+                check(&props_eq, &[], &[("/p.conf", text)]).is_err(),
+                "{text}"
+            );
+        }
+        assert!(check(
+            &props,
+            &[],
+            &[("/p.conf", "spark.master local[2]\n# spark.remote sc://x")]
+        )
+        .is_ok());
+        let defaults = "spark.remote sc://shared";
+        assert!(check(
+            &job,
+            &[("SPARK_CONF_DIR", "/c")],
+            &[("/c/spark-defaults.conf", defaults)]
+        )
+        .is_err());
+        assert!(check(
+            &job,
+            &[("SPARK_HOME", "/s")],
+            &[("/s/conf/spark-defaults.conf", defaults)]
+        )
+        .is_err());
+        let by_path = ["/opt/spark/bin/spark-submit", "job.py"];
+        assert!(check(
+            &by_path,
+            &[],
+            &[("/opt/spark/bin/../conf/spark-defaults.conf", defaults)]
+        )
+        .is_err());
+        let late = [
+            "spark-submit",
+            "--master",
+            "local",
+            "--properties-file",
+            "/p.conf",
+            "job.py",
+        ];
+        assert!(check(&late, &[], &[("/p.conf", defaults)]).is_err());
+        let after_app = ["spark-submit", "job.py", "--properties-file", "/p.conf"];
+        assert!(check(&after_app, &[], &[("/p.conf", defaults)]).is_ok());
     }
 
     #[test]
