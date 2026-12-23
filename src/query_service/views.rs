@@ -165,15 +165,15 @@ pub fn bodies(latest: &str, prices: &Prices) -> Vec<(&'static str, String)> {
         "trace_id, trace_user",
         "true",
     );
-    // Committed outputs of runs an agent started (src/writer/lineage.rs); `version` is the
-    // engine's snapshot id as text, exact where a JSON number would not be.
+    // Committed outputs of runs an agent started (src/writer/lineage.rs); the snapshot id
+    // OpenLineage reported, as text, exact where a JSON number would not be.
     let writes = format!(
         "(SELECT trace_id, session_id, user_id, tool_span_id, job, run_id, committed_at, \
          json_extract_string(d, '$.facets.catalog.name') AS catalog, \
          json_extract_string(d, '$.facets.symlinks.identifiers[0].name') AS table_name, \
          json_extract_string(d, '$.namespace') AS dataset_namespace, \
          json_extract_string(d, '$.name') AS dataset_name, \
-         json_extract_string(d, '$.facets.version.datasetVersion') AS snapshot_id, \
+         json_extract_string(d, '$.facets.version.datasetVersion') AS reported_snapshot_id, \
          TRY_CAST(json_extract(d, '$.outputFacets.outputStatistics.rowCount') AS BIGINT) AS \"rows\" \
          FROM (SELECT trace_id, {OWN_IDS}, parent_span_id AS tool_span_id, name AS job, \
          attributes['openlineage.run_id'] AS run_id, start_time AS committed_at, \
@@ -187,7 +187,7 @@ pub fn bodies(latest: &str, prices: &Prices) -> Vec<(&'static str, String)> {
         "(SELECT w.*, a.spark_app_ids, a.agent_started_at FROM \
          (SELECT trace_id, any_value(session_id) AS session_id, any_value(user_id) AS user_id, \
          catalog, table_name, dataset_namespace, dataset_name, \
-         list(DISTINCT snapshot_id ORDER BY snapshot_id) AS snapshot_ids, \
+         list(DISTINCT reported_snapshot_id ORDER BY reported_snapshot_id) AS reported_snapshot_ids, \
          min(committed_at) AS first_committed_at, max(committed_at) AS last_committed_at \
          FROM {writes} AS w \
          GROUP BY trace_id, catalog, table_name, dataset_namespace, dataset_name) AS w \

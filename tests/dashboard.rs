@@ -1889,7 +1889,7 @@ async fn agent_writes_name_each_commit_an_agent_made_and_how_to_revert_them() {
                 r["trace_id"].as_str().unwrap(),
                 r["session_id"].as_str().unwrap(),
                 r["table_name"].as_str().unwrap(),
-                r["snapshot_id"].as_str().unwrap(),
+                r["reported_snapshot_id"].as_str().unwrap(),
             )
         })
         .collect();
@@ -1918,7 +1918,7 @@ async fn agent_writes_name_each_commit_an_agent_made_and_how_to_revert_them() {
     assert_eq!(plan[0]["catalog"], "lake");
     assert_eq!(plan[0]["table_name"], "db.orders");
     assert_eq!(
-        plan[0]["snapshot_ids"],
+        plan[0]["reported_snapshot_ids"],
         serde_json::json!(["3003766085535232901", "5214825384741882794"])
     );
     assert_eq!(plan[0]["session_id"], "s-42");

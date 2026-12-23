@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# spark-submit with the Iceberg and OpenLineage packages and a local hadoop catalog `lake`.
+exec "$SPARK_HOME/bin/spark-submit" --master 'local[2]' \
+  --conf spark.driver.bindAddress=127.0.0.1 --conf spark.driver.host=127.0.0.1 \
+  --packages "org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:${ICEBERG_VERSION:-1.11.0},io.openlineage:openlineage-spark_2.12:${OPENLINEAGE_VERSION:-1.56.0}" \
+  --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
+  --conf spark.sql.catalog.lake=org.apache.iceberg.spark.SparkCatalog --conf spark.sql.catalog.lake.type=hadoop \
+  --conf "spark.sql.catalog.lake.warehouse=$E2E_WAREHOUSE" \
+  --conf spark.openlineage.namespace=e2e "$@"
