@@ -67,6 +67,7 @@ pub async fn prepare(
         config.sink.max_in_flight_file_uploads,
     )?);
     let workers = if let Some(ice) = &config.sink.iceberg {
+        crate::writer::evals::table::open_all(ice).await;
         let writer = crate::writer::iceberg::IcebergWriter::from_config(ice)
             .await?
             .with_upload_limiter(uploads);

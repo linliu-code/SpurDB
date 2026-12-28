@@ -350,6 +350,8 @@ pub const STORAGE_PATH: &str = "--storage-path";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     TracesTable,
+    /// Datasets and scores; their names are fixed (`common::evals`).
+    EvalTables,
 }
 
 impl TableType {
@@ -357,22 +359,13 @@ impl TableType {
     pub fn dir(self) -> &'static str {
         match self {
             Self::TracesTable => "traces",
-        }
-    }
-
-    pub fn default_table_name(self) -> &'static str {
-        match self {
-            Self::TracesTable => "traces_table",
-        }
-    }
-
-    /// The setting that renames the table.
-    pub fn table_name_var(self) -> &'static str {
-        match self {
-            Self::TracesTable => "SPURDB_TRACE_TABLE_NAME",
+            Self::EvalTables => "evals",
         }
     }
 }
+
+const TRACE_TABLE_NAME_VAR: &str = "SPURDB_TRACE_TABLE_NAME";
+const DEFAULT_TRACE_TABLE_NAME: &str = "traces_table";
 
 /// `SPURDB_TABLE_FORMAT`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +400,7 @@ impl TableLocation {
             options,
             database: name("SPURDB_DATABASE_NAME", DEFAULT_DATABASE)?,
             table_type,
-            table: name(table_type.table_name_var(), table_type.default_table_name())?,
+            table: trace_table_name()?,
             format: table_format()?,
         })
     }
@@ -481,6 +474,18 @@ fn storage_url(raw: &str) -> Result<(String, Option<String>), ConfigError> {
 }
 
 /// A database or table name: also a directory and an Iceberg identifier, so letters, digits and `_` only.
+/// The eval tables share the namespace, so their names are reserved.
+fn trace_table_name() -> Result<String, ConfigError> {
+    let table = name(TRACE_TABLE_NAME_VAR, DEFAULT_TRACE_TABLE_NAME)?;
+    if table == crate::common::evals::SCORES {
+        return Err(ConfigError::OutOfRange {
+            var: TRACE_TABLE_NAME_VAR,
+            message: format!("`{table}` is reserved for an eval table"),
+        });
+    }
+    Ok(table)
+}
+
 fn name(var: &'static str, default: &str) -> Result<String, ConfigError> {
     let value = string(var, default);
     let value = value.trim();
@@ -625,6 +630,18 @@ impl IcebergConfig {
                 self.namespace,
                 TableType::TracesTable.dir(),
                 self.table
+            )
+        })
+    }
+
+    /// `<storage path>/<database>/evals/<table>`; `None` without a storage path.
+    pub fn eval_table_location(&self, table: &str) -> Option<String> {
+        let root = self.warehouse.trim_end_matches('/');
+        (!root.is_empty()).then(|| {
+            format!(
+                "{root}/{}/{}/{table}",
+                self.namespace,
+                TableType::EvalTables.dir()
             )
         })
     }
@@ -1642,7 +1659,25 @@ mod tests {
                 ice.table_location().as_deref(),
                 Some("s3://bucket/root/default_db/traces/traces_table")
             );
+            assert_eq!(
+                ice.eval_table_location("scores").as_deref(),
+                Some("s3://bucket/root/default_db/evals/scores")
+            );
         });
+    }
+
+    #[test]
+    fn an_eval_table_name_is_not_a_trace_table_name() {
+        with_env(
+            &[
+                ("TEST_STORAGE_PATH", "gs://b/p"),
+                ("SPURDB_TRACE_TABLE_NAME", "scores"),
+            ],
+            || {
+                let err = Config::from_env(&storage()).unwrap_err().to_string();
+                assert!(err.contains("reserved"), "{err}");
+            },
+        );
     }
 
     #[test]

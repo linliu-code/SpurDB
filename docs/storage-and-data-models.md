@@ -158,6 +158,37 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 `trace_id` and `span_id` together identify a span. Within each flush, `written_at` breaks ties between versions of that key: the row with the greatest value wins. Equal values keep the first row seen. Retries in later flushes remain separate stored rows; query `traces_latest` for one row per span (see [Query Schema](#query-schema)).
 
+## Eval Tables
+
+Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning and keeps writing traces. Plain Parquet mode has no eval tables.
+
+Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts with another writer returns to SpurDB instead of being retried by the Iceberg library. Eval writes are not served yet; when they are, each one commits to one table in one Iceberg commit, and an edit that must not lose a concurrent change re-checks its precondition after a conflict.
+
+### Scores
+
+`scores` keeps one row per score write; nothing is rewritten. The write routes are not served yet. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates.
+
+| Column | Type | Description |
+|---|---|---|
+| `score_id` | string | Client-supplied or server-generated id |
+| `name` | string | Metric name |
+| `value_type` | string | `NUMERIC`, `BOOLEAN` or `CATEGORICAL` |
+| `numeric_value` | double | Set when `value_type` is `NUMERIC`; finite |
+| `boolean_value` | boolean | Set when `value_type` is `BOOLEAN` |
+| `categorical_value` | string | Set when `value_type` is `CATEGORICAL` |
+| `explanation` | string | Optional free text |
+| `metadata` | string | Optional canonical JSON: sorted keys, no insignificant whitespace |
+| `subject_type` | string | `TRACE` or `SPAN` |
+| `subject_id` | string | The trace or span id; not checked against `traces` |
+| `trace_id` | string | Required when `subject_type` is `SPAN` |
+| `source` | string | `APPLICATION`, `HUMAN` or `EVALUATOR` |
+| `evaluator_name` | string | Optional |
+| `evaluator_version` | string | Optional |
+| `op` | string | `CREATE`, `UPDATE` or `DELETE`, set by the server |
+| `revision` | long | `1` on a `CREATE`; an `UPDATE` carries the revision it replaced plus one |
+| `content_hash` | string | Hash of the score's content, written by the server |
+| `written_at` | timestamptz | Server time of the write; informational |
+
 ## Query Schema
 
 Two relations are queryable:

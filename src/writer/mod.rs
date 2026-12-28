@@ -8,6 +8,7 @@ pub mod committer;
 pub mod convert;
 pub mod decoder;
 pub mod endpoint;
+pub mod evals;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod iceberg;

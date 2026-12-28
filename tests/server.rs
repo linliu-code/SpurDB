@@ -230,6 +230,9 @@ async fn all_in_one_and_split_services_serve_and_drain() {
         );
     }
     assert!(dir.0.join("iceberg/catalog.db").is_file());
+    // The writer creates the eval tables at start, next to traces.
+    let scores = dir.0.join("iceberg/default_db/evals/scores/metadata");
+    assert!(scores.is_dir(), "missing {}", scores.display());
 
     let occupied = std::net::TcpListener::bind(&addr[3]).unwrap();
     let mut failed = start(&dir, "occupied-ui", &[], &addr);

@@ -106,8 +106,10 @@ Tests enforce these. Changing one is a design change, not a refactor.
 - Conversion is deterministic. Identical spans must produce byte-identical
   rows, or replay stops being idempotent. This is why metadata map keys are
   sorted.
-- One record key. Every row is keyed `trace_id:span_id`. The
-  only storage model is one `traces` table containing all span columns.
+- One record key per table. Every trace row is keyed `trace_id:span_id`,
+  in one `traces` table containing all span columns. Eval records (scores,
+  and later datasets) live in their own tables, each with one key; see
+  `docs/storage-and-data-models.md#eval-tables`.
 - Newest version wins. Precombine keeps the row with the greatest
   `written_at`, never the first or last one seen. Every dedup path
   (columnar `claim_key_parts` in production, and the test-only record
