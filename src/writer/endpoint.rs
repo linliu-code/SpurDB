@@ -301,7 +301,7 @@ impl From<DecodeError> for WriteError {
     }
 }
 
-async fn read_capped(body: Body, limit: usize) -> Result<Bytes, WriteError> {
+pub(crate) async fn read_capped(body: Body, limit: usize) -> Result<Bytes, WriteError> {
     use futures::StreamExt;
     let mut stream = body.into_data_stream();
     let mut buf = bytes::BytesMut::new();

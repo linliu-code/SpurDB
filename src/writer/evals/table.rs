@@ -6,6 +6,7 @@
 use crate::common::config::IcebergConfig;
 use crate::common::error::SinkError;
 use crate::common::evals::{self, Column, ColumnType, EVAL_TABLE_VERSION, EVAL_TABLE_VERSION_PROP};
+use crate::writer::evals::scores::EvalStore;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
@@ -13,20 +14,20 @@ use std::sync::Arc;
 
 /// Opened at writer start. A failure is logged and never stops trace writes: eval tables
 /// may need permissions or a version a trace deployment does not have.
-pub(crate) async fn open_all(cfg: &IcebergConfig) -> bool {
+pub(crate) async fn open_all(cfg: &IcebergConfig) -> Option<Arc<EvalStore>> {
     match try_open_all(cfg).await {
-        Ok(()) => true,
+        Ok(store) => Some(Arc::new(store)),
         Err(error) => {
             tracing::warn!(%error, "eval tables unavailable; trace writes are unaffected");
-            false
+            None
         }
     }
 }
 
-async fn try_open_all(cfg: &IcebergConfig) -> Result<(), SinkError> {
+async fn try_open_all(cfg: &IcebergConfig) -> Result<EvalStore, SinkError> {
     let catalog = crate::common::catalog::catalog_from_config(cfg).await?;
     crate::common::catalog::ensure_namespace(catalog.as_ref(), &cfg.namespace).await?;
-    open_eval_table(
+    let scores = open_eval_table(
         catalog.as_ref(),
         &cfg.namespace,
         evals::SCORES,
@@ -34,7 +35,7 @@ async fn try_open_all(cfg: &IcebergConfig) -> Result<(), SinkError> {
         cfg.eval_table_location(evals::SCORES),
     )
     .await?;
-    Ok(())
+    Ok(EvalStore::new(catalog, scores.identifier().clone()))
 }
 
 pub(crate) async fn open_eval_table(
@@ -149,10 +150,10 @@ fn check(table: &Table, columns: &[Column]) -> Result<(), SinkError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> std::path::PathBuf {
+    pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -233,7 +234,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    fn sql_config(dir: &std::path::Path, namespace: &str) -> IcebergConfig {
+    pub(crate) fn sql_config(dir: &std::path::Path, namespace: &str) -> IcebergConfig {
         use crate::common::config::CatalogKind;
         use std::time::Duration;
         IcebergConfig {
@@ -257,7 +258,7 @@ mod tests {
     async fn a_table_that_cannot_be_used_does_not_fail_the_start() {
         let dir = scratch("evals-start");
         let cfg = sql_config(&dir, "db");
-        assert!(open_all(&cfg).await);
+        assert!(open_all(&cfg).await.is_some());
         let other = sql_config(&dir, "other");
         let catalog = crate::common::catalog::catalog_from_config(&other)
             .await
@@ -276,7 +277,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!open_all(&other).await);
+        assert!(open_all(&other).await.is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 

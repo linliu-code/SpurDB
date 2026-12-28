@@ -66,8 +66,12 @@ pub async fn prepare(
     let uploads = Arc::new(crate::writer::upload_limiter::UploadLimiter::new(
         config.sink.max_in_flight_file_uploads,
     )?);
+    let mut evals = crate::writer::evals::routes::EvalState {
+        store: None,
+        iceberg: config.sink.iceberg.is_some(),
+    };
     let workers = if let Some(ice) = &config.sink.iceberg {
-        crate::writer::evals::table::open_all(ice).await;
+        evals.store = crate::writer::evals::table::open_all(ice).await;
         let writer = crate::writer::iceberg::IcebergWriter::from_config(ice)
             .await?
             .with_upload_limiter(uploads);
@@ -142,7 +146,7 @@ pub async fn prepare(
     tracing::info!(addr = %config.server.addr, "spurdb listening");
 
     Ok(Writer {
-        app: router(state.clone()),
+        app: router(state.clone()).merge(crate::writer::evals::routes::router(evals)),
         listener,
         grpc,
         state,

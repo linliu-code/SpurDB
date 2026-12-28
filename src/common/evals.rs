@@ -47,3 +47,51 @@ pub fn scores_columns() -> &'static [Column] {
         ("written_at", Timestamptz, true),
     ]
 }
+
+/// JSON with object keys sorted at every level, so equal content always hashes equal.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                serde_json::Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), sorted(&map[k])))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    sorted(value).to_string()
+}
+
+/// Hex sha256 of the canonical JSON; written to `content_hash`.
+pub fn content_hash(value: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(canonical_json(value).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_ignores_key_order_at_every_level() {
+        let a = serde_json::json!({"b": 1, "a": {"y": [{"q": 1, "p": 2}], "x": null}});
+        let b = serde_json::json!({"a": {"x": null, "y": [{"p": 2, "q": 1}]}, "b": 1});
+        assert_eq!(
+            canonical_json(&a),
+            r#"{"a":{"x":null,"y":[{"p":2,"q":1}]},"b":1}"#
+        );
+        assert_eq!(content_hash(&a), content_hash(&b));
+        assert_ne!(content_hash(&a), content_hash(&serde_json::json!({"b": 2})));
+    }
+}

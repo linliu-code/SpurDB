@@ -488,7 +488,7 @@ pub(crate) enum Evidence<T> {
     Unverified(String),
 }
 
-async fn reconcile(
+pub(crate) async fn reconcile(
     catalog: &Arc<dyn Catalog>,
     ident: &TableIdent,
     base: &Table,
