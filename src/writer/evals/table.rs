@@ -5,9 +5,9 @@
 
 use crate::common::config::IcebergConfig;
 use crate::common::error::SinkError;
-use crate::common::evals::{self, Column, ColumnType, EVAL_TABLE_VERSION, EVAL_TABLE_VERSION_PROP};
+use crate::common::evals::{self, Column, EVAL_TABLE_VERSION, EVAL_TABLE_VERSION_PROP};
 use crate::writer::evals::scores::EvalStore;
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{NestedField, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use std::sync::Arc;
@@ -96,7 +96,7 @@ fn schema(columns: &[Column]) -> Result<Schema, SinkError> {
             Arc::new(NestedField::new(
                 i as i32 + 1,
                 name,
-                Type::Primitive(primitive(ty)),
+                Type::Primitive(evals::primitive(ty)),
                 required,
             ))
         })
@@ -108,50 +108,14 @@ fn schema(columns: &[Column]) -> Result<Schema, SinkError> {
         .map_err(|e| SinkError::Encode(format!("build eval schema: {e}")))
 }
 
-fn primitive(ty: ColumnType) -> PrimitiveType {
-    match ty {
-        ColumnType::Str => PrimitiveType::String,
-        ColumnType::F64 => PrimitiveType::Double,
-        ColumnType::Bool => PrimitiveType::Boolean,
-        ColumnType::I64 => PrimitiveType::Long,
-        ColumnType::Timestamptz => PrimitiveType::Timestamptz,
-    }
-}
-
-/// Drift is fatal, as for traces: a different version, column set, order, type or nullability.
 fn check(table: &Table, columns: &[Column]) -> Result<(), SinkError> {
-    let found = table.metadata().properties().get(EVAL_TABLE_VERSION_PROP);
-    if found.map(String::as_str) != Some(EVAL_TABLE_VERSION) {
-        return Err(SinkError::Storage(format!(
-            "table {} has {EVAL_TABLE_VERSION_PROP}={}, this build needs {EVAL_TABLE_VERSION}",
-            table.identifier(),
-            found.map_or("<unset>", String::as_str)
-        )));
-    }
-    let have: Vec<(&str, Type, bool)> = table
-        .metadata()
-        .current_schema()
-        .as_struct()
-        .fields()
-        .iter()
-        .map(|f| (f.name.as_str(), (*f.field_type).clone(), f.required))
-        .collect();
-    let want: Vec<(&str, Type, bool)> = columns
-        .iter()
-        .map(|&(name, ty, required)| (name, Type::Primitive(primitive(ty)), required))
-        .collect();
-    if have != want {
-        return Err(SinkError::Storage(format!(
-            "table {} schema differs from this build: expected {want:?}, got {have:?}",
-            table.identifier()
-        )));
-    }
-    Ok(())
+    evals::check_table(table, columns).map_err(SinkError::Storage)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::common::evals::ColumnType;
 
     pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()

@@ -17,17 +17,21 @@ use super::{QueryEngine, QueryResult, ReadError};
 use crate::common::schema::{is_time_column, Kind};
 
 mod cache;
+mod evals;
 mod gcs;
 #[cfg(duckdb_prebuilt_static)]
 mod prebuilt;
 pub(crate) mod snapshot;
 
+use evals::{EvalSet, Relation};
 use snapshot::{Published, Refresher, Snapshots};
 
 pub enum Source {
     Iceberg {
         catalog: Arc<dyn Catalog>,
         table: TableIdent,
+        /// `<storage path>/<database>/evals/`; `None` without a storage path.
+        eval_dir: Option<String>,
     },
     Parquet {
         location: String,
@@ -35,7 +39,7 @@ pub enum Source {
 }
 
 enum Backing {
-    Iceberg(Arc<Snapshots>),
+    Iceberg(Arc<Snapshots>, Arc<EvalSet>),
     Parquet { location: String },
 }
 
@@ -43,7 +47,7 @@ pub struct DuckDbEngine {
     source: Backing,
     db: Arc<Mutex<duckdb::Connection>>,
     refresh: std::time::Duration,
-    _refresher: Option<Refresher>,
+    _refreshers: Vec<Refresher>,
     _gcs_token: Option<gcs::TokenRefresher>,
     location: String,
     active: Arc<AtomicUsize>,
@@ -198,14 +202,66 @@ fn plan_schema(
 }
 
 enum View {
-    Iceberg(Arc<Published>),
+    Iceberg(Arc<Published>, Arc<[Relation]>),
     Parquet { glob: String },
+}
+
+/// Binding a view reads its table's metadata, so a query binds only the eval tables it names
+/// as an identifier; a literal or comment naming one binds nothing.
+fn named<'a>(evals: &'a [Relation], sql: &str) -> impl Iterator<Item = &'a Relation> {
+    let words = identifiers(sql);
+    evals
+        .iter()
+        .filter(move |r| words.iter().any(|w| w.eq_ignore_ascii_case(&r.view)))
+}
+
+fn identifiers(sql: &str) -> Vec<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                let mut text = String::new();
+                while let Some(d) = chars.next() {
+                    if d == c && chars.next_if_eq(&c).is_none() {
+                        break;
+                    }
+                    text.push(d);
+                }
+                if c == '"' {
+                    out.push(text);
+                }
+            }
+            '-' if chars.next_if_eq(&'-').is_some() => {
+                chars.find(|&d| d == '\n');
+            }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut star = false;
+                for d in chars.by_ref() {
+                    if star && d == '/' {
+                        break;
+                    }
+                    star = d == '*';
+                }
+            }
+            c if word(c) => {
+                let mut text = String::from(c);
+                while let Some(d) = chars.next_if(|&d| word(d)) {
+                    text.push(d);
+                }
+                out.push(text);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl View {
     fn sql(&self, conn: &duckdb::Connection) -> Result<String, ReadError> {
         let body = match self {
-            Self::Iceberg(published) => published.body.clone(),
+            Self::Iceberg(published, _) => published.body.clone(),
             Self::Parquet { glob } => {
                 let files: i64 = conn
                     .query_row(
@@ -238,20 +294,44 @@ impl View {
         Ok(format!("CREATE OR REPLACE TEMP VIEW traces AS {body};"))
     }
 
-    fn bind(&self, conn: &duckdb::Connection) -> Result<(), ReadError> {
-        conn.execute_batch(&self.sql(conn)?).map_err(engine_err)
+    fn bind(&self, conn: &duckdb::Connection, query: &str) -> Result<(), ReadError> {
+        let mut sql = self.sql(conn)?;
+        if let Self::Iceberg(_, evals) = self {
+            for r in named(evals, query) {
+                sql.push_str(&format!(
+                    "CREATE OR REPLACE TEMP VIEW {} AS {};",
+                    r.view, r.body
+                ));
+            }
+        }
+        conn.execute_batch(&sql).map_err(engine_err)
     }
 
-    fn bind_shape(&self, conn: &duckdb::Connection) -> Result<(), ReadError> {
+    fn bind_shape(&self, conn: &duckdb::Connection, query: &str) -> Result<(), ReadError> {
         match self {
-            Self::Iceberg(published) => conn
-                .execute_batch(&format!(
-                    "CREATE OR REPLACE TEMP VIEW traces AS {};",
-                    published.shape
-                ))
-                .map_err(engine_err),
-            Self::Parquet { .. } => self.bind(conn),
+            Self::Iceberg(published, evals) => {
+                let mut sql = format!("CREATE OR REPLACE TEMP VIEW traces AS {};", published.shape);
+                for r in named(evals, query) {
+                    sql.push_str(&format!(
+                        "CREATE OR REPLACE TEMP VIEW {} AS {};",
+                        r.view, r.shape
+                    ));
+                }
+                conn.execute_batch(&sql).map_err(engine_err)
+            }
+            Self::Parquet { .. } => self.bind(conn, query),
         }
+    }
+
+    /// The volatile placeholder forces one rebind against this query's pinned snapshot.
+    fn placeholders(&self, query: &str) -> String {
+        let Self::Iceberg(_, evals) = self else {
+            return String::new();
+        };
+        std::iter::once("traces")
+            .chain(named(evals, query).map(|r| r.view.as_str()))
+            .map(|v| format!("CREATE OR REPLACE TEMP TABLE {v}_shape AS SELECT * FROM {v} LIMIT 0; CREATE OR REPLACE TEMP VIEW {v} AS SELECT s.* FROM (SELECT current_database() AS g) p LEFT JOIN temp.{v}_shape s ON true WHERE error('spurdb placeholder executed in ' || g) IS NULL;"))
+            .collect()
     }
 }
 
@@ -348,11 +428,11 @@ fn run(
     schema_tx: SchemaTx,
     tx: BatchTx,
 ) {
-    let iceberg = matches!(view, View::Iceberg(_));
+    let iceberg = matches!(view, View::Iceberg(..));
     let bound = if schema_only || iceberg {
-        view.bind_shape(conn)
+        view.bind_shape(conn, sql)
     } else {
-        view.bind(conn)
+        view.bind(conn, sql)
     };
     if let Err(e) = bound {
         let _ = schema_tx.send(Err(e));
@@ -363,8 +443,10 @@ fn run(
         return;
     }
     if iceberg {
-        // The volatile placeholder forces one rebind against this query's pinned snapshot.
-        if let Err(e) = conn.execute_batch("CREATE OR REPLACE TEMP TABLE spans_shape AS SELECT * FROM traces LIMIT 0; CREATE OR REPLACE TEMP VIEW traces AS SELECT s.* FROM (SELECT current_database() AS g) p LEFT JOIN temp.spans_shape s ON true WHERE error('spurdb placeholder executed in ' || g) IS NULL;").map_err(engine_err) {
+        if let Err(e) = conn
+            .execute_batch(&view.placeholders(sql))
+            .map_err(engine_err)
+        {
             let _ = schema_tx.send(Err(e));
             return;
         }
@@ -377,7 +459,7 @@ fn run(
         }
     };
     if iceberg {
-        if let Err(e) = view.bind(conn) {
+        if let Err(e) = view.bind(conn, sql) {
             let _ = schema_tx.send(Err(e));
             return;
         }
@@ -410,7 +492,7 @@ fn explain_plan(
     view: &View,
     hide: &[&str],
 ) -> Result<String, ReadError> {
-    view.bind(conn)?;
+    view.bind(conn, sql)?;
     // JSON, not the box: the box wraps paths mid-token.
     let mut stmt = conn
         .prepare(&format!("EXPLAIN (FORMAT JSON) {sql}"))
@@ -631,7 +713,12 @@ fn allow_tls_certificate(conn: &duckdb::Connection, file: &str) -> Result<(), Re
 impl DuckDbEngine {
     #[cfg(any(test, feature = "test-util"))]
     pub async fn iceberg(catalog: Arc<dyn Catalog>, table: TableIdent) -> Result<Self, ReadError> {
-        Self::new(Source::Iceberg { catalog, table }).await
+        Self::new(Source::Iceberg {
+            catalog,
+            table,
+            eval_dir: None,
+        })
+        .await
     }
 
     pub async fn new_with_schema(
@@ -644,8 +731,12 @@ impl DuckDbEngine {
     }
 
     pub async fn new(source: Source) -> Result<Self, ReadError> {
-        let (source, location, allowed) = match source {
-            Source::Iceberg { catalog, table } => {
+        let (source, location, allowed, allowed_evals) = match source {
+            Source::Iceberg {
+                catalog,
+                table,
+                eval_dir,
+            } => {
                 let location = catalog
                     .load_table(&table)
                     .await
@@ -653,18 +744,31 @@ impl DuckDbEngine {
                     .metadata()
                     .location()
                     .to_string();
-                let allowed = location.clone();
-                (Source::Iceberg { catalog, table }, location, allowed)
+                let evals = evals::allow_list(catalog.as_ref(), table.namespace(), eval_dir).await;
+                let allowed = std::iter::once(location.clone())
+                    .chain(evals.iter().cloned())
+                    .collect();
+                (
+                    Source::Iceberg {
+                        catalog,
+                        table,
+                        eval_dir: None,
+                    },
+                    location,
+                    allowed,
+                    evals,
+                )
             }
             Source::Parquet { location } => {
                 let location = parquet_location(&location)?;
-                let allowed = format!("{location}/");
+                let allowed = vec![format!("{location}/")];
                 (
                     Source::Parquet {
                         location: location.clone(),
                     },
                     location,
                     allowed,
+                    Vec::new(),
                 )
             }
         };
@@ -681,7 +785,7 @@ impl DuckDbEngine {
         ))
         .map_err(engine_err)?;
 
-        let mut allowed_directories = vec![allowed];
+        let mut allowed_directories: Vec<String> = allowed;
         let mut gcs_credentials = None;
         if location.starts_with("s3://") {
             conn.execute_batch(&format!(
@@ -730,20 +834,30 @@ impl DuckDbEngine {
             crate::common::config::parse_or_zero("SPURDB_QUERY_CATALOG_PRE_FETCH_MS", 1_000)
                 .map_err(engine_err)?,
         );
-        let (source, refresher) = match source {
-            Source::Iceberg { catalog, table } => {
+        let (source, refreshers) = match source {
+            Source::Iceberg { catalog, table, .. } => {
+                let evals = Arc::new(EvalSet::new(
+                    Arc::clone(&catalog),
+                    table.namespace().clone(),
+                    allowed_evals,
+                ));
                 let snapshots = Arc::new(Snapshots::new(catalog, table, Arc::clone(&db)));
                 snapshots.reload().await?;
-                let refresher = (!refresh.is_zero()).then(|| snapshots.refresh(refresh));
-                (Backing::Iceberg(snapshots), refresher)
+                evals.reload().await;
+                let refreshers = if refresh.is_zero() {
+                    Vec::new()
+                } else {
+                    vec![snapshots.refresh(refresh), evals.refresh(refresh)]
+                };
+                (Backing::Iceberg(snapshots, evals), refreshers)
             }
-            Source::Parquet { location } => (Backing::Parquet { location }, None),
+            Source::Parquet { location } => (Backing::Parquet { location }, Vec::new()),
         };
         Ok(Self {
             source,
             db,
             refresh,
-            _refresher: refresher,
+            _refreshers: refreshers,
             _gcs_token: gcs_token,
             location,
             active: Arc::default(),
@@ -757,13 +871,13 @@ impl DuckDbEngine {
 
     async fn view(&self) -> Result<View, ReadError> {
         match &self.source {
-            Backing::Iceberg(snapshots) => {
-                let published = if self.refresh.is_zero() {
-                    snapshots.reload().await?
+            Backing::Iceberg(snapshots, evals) => {
+                let (published, evals) = if self.refresh.is_zero() {
+                    (snapshots.reload().await?, evals.reload().await)
                 } else {
-                    snapshots.current()?
+                    (snapshots.current()?, evals.current())
                 };
-                Ok(View::Iceberg(published))
+                Ok(View::Iceberg(published, evals))
             }
             Backing::Parquet { location } => Ok(View::Parquet {
                 glob: format!("{location}/date=*/traces-*.parquet"),
@@ -776,10 +890,15 @@ impl DuckDbEngine {
         let conn = self.db.lock().unwrap().try_clone().map_err(engine_err)?;
         let (live, interrupt) = Live::new(conn);
         // DuckDB echoes a path both with and without `file://`.
-        let hide = match &view {
-            View::Iceberg(published) => [published.metadata.clone(), self.location.clone()]
-                .map(|p| p.trim_start_matches("file://").to_string()),
-            View::Parquet { .. } => [self.location.clone(), format!("file://{}", self.location)],
+        let hide: Vec<String> = match &view {
+            View::Iceberg(published, evals) => [&published.metadata, &self.location]
+                .into_iter()
+                .map(|p| p.trim_start_matches("file://").to_string())
+                .chain(evals.iter().flat_map(|r| r.paths.iter().cloned()))
+                .collect(),
+            View::Parquet { .. } => {
+                vec![self.location.clone(), format!("file://{}", self.location)]
+            }
         };
         self.active.fetch_add(1, Ordering::SeqCst);
         let guard = Active(Arc::clone(&self.active));
@@ -801,7 +920,7 @@ impl DuckDbEngine {
         let (schema_tx, schema_rx) = oneshot::channel();
         let (tx, rx) = mpsc::channel(2);
         tokio::task::spawn_blocking(move || {
-            let hide = job.hide.each_ref().map(String::as_str);
+            let hide: Vec<&str> = job.hide.iter().map(String::as_str).collect();
             run(
                 job.live.conn(),
                 &sql,
@@ -822,7 +941,7 @@ impl DuckDbEngine {
 struct Job {
     live: Live,
     view: View,
-    hide: [String; 2],
+    hide: Vec<String>,
     _guard: Active,
 }
 
@@ -848,7 +967,7 @@ impl QueryEngine for DuckDbEngine {
         let location = self.location.clone();
         let (tx, rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let hide = job.hide.each_ref().map(String::as_str);
+            let hide: Vec<&str> = job.hide.iter().map(String::as_str).collect();
             let plan = explain_plan(job.live.conn(), &sql, &job.view, &hide);
             let _ = tx.send(plan.and_then(|p| redact(&p, &hide, &location, &sql)));
         });
@@ -861,6 +980,16 @@ impl QueryEngine for DuckDbEngine {
 mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn only_identifiers_can_name_a_view() {
+        let sql =
+            "SELECT \"a\"\"b\", x1 FROM t -- c\n WHERE y = 'it''s scores_rows' /* d */ AND \"Z\"";
+        assert_eq!(
+            identifiers(sql),
+            ["SELECT", "a\"b", "x1", "FROM", "t", "WHERE", "y", "AND", "Z"]
+        );
+    }
 
     #[test]
     fn bundled_duckdb_version() {

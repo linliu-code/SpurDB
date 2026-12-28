@@ -162,6 +162,8 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning and keeps writing traces. Plain Parquet mode has no eval tables.
 
+The query service reads the eval tables next to `traces`, loading them as one set at each refresh. With a storage path it allows `<database>/evals/`, so a table the writer creates later is read after the next refresh, without a restart. Without a storage path the catalog chooses locations, so only the eval tables that exist when the query service starts are readable; one created later fails the queries that read it until the query service restarts. A table whose version or columns differ from the build also fails the queries that read it, and trace queries are unaffected. Eval tables are not yet queryable over SQL.
+
 Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts with another writer returns to SpurDB instead of being retried by the Iceberg library. Each eval write commits to one table in one Iceberg commit, and an edit that must not lose a concurrent change re-checks its precondition after a conflict.
 
 ### Scores

@@ -48,7 +48,11 @@ pub async fn prepare(
             );
             let loaded = catalog.load_table(&table).await?;
             check_table_location(&loaded, ice.table_location().as_deref())?;
-            Source::Iceberg { catalog, table }
+            Source::Iceberg {
+                catalog,
+                table,
+                eval_dir: ice.eval_dir(),
+            }
         }
         ReadSource::Parquet { location } => Source::Parquet { location },
     };

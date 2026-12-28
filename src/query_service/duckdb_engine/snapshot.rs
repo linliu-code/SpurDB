@@ -25,6 +25,12 @@ pub(crate) struct Snapshots {
 
 pub(crate) struct Refresher(tokio::task::JoinHandle<()>);
 
+impl Refresher {
+    pub fn spawn(task: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+}
+
 impl Drop for Refresher {
     fn drop(&mut self) {
         self.0.abort();

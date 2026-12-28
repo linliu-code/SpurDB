@@ -10,6 +10,12 @@ pub const EVAL_TABLE_VERSION: &str = "1";
 
 pub const SCORES: &str = "scores";
 
+/// Every eval table, a referencing table before the one it references: the reader loads
+/// them in this order, so an eval row it sees never points at an eval row it cannot see.
+pub const EVAL_TABLES: &[(&str, Columns)] = &[(SCORES, scores_columns)];
+
+pub type Columns = fn() -> &'static [Column];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
     Str,
@@ -77,6 +83,49 @@ pub fn content_hash(value: &serde_json::Value) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+pub fn primitive(ty: ColumnType) -> iceberg::spec::PrimitiveType {
+    use iceberg::spec::PrimitiveType;
+    match ty {
+        ColumnType::Str => PrimitiveType::String,
+        ColumnType::F64 => PrimitiveType::Double,
+        ColumnType::Bool => PrimitiveType::Boolean,
+        ColumnType::I64 => PrimitiveType::Long,
+        ColumnType::Timestamptz => PrimitiveType::Timestamptz,
+    }
+}
+
+/// Drift is fatal, as for traces: a different version, column set, order, type or nullability.
+pub fn check_table(table: &iceberg::table::Table, columns: &[Column]) -> Result<(), String> {
+    use iceberg::spec::Type;
+    let found = table.metadata().properties().get(EVAL_TABLE_VERSION_PROP);
+    if found.map(String::as_str) != Some(EVAL_TABLE_VERSION) {
+        return Err(format!(
+            "table {} has {EVAL_TABLE_VERSION_PROP}={}, this build needs {EVAL_TABLE_VERSION}",
+            table.identifier(),
+            found.map_or("<unset>", String::as_str)
+        ));
+    }
+    let have: Vec<(&str, Type, bool)> = table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| (f.name.as_str(), (*f.field_type).clone(), f.required))
+        .collect();
+    let want: Vec<(&str, Type, bool)> = columns
+        .iter()
+        .map(|&(name, ty, required)| (name, Type::Primitive(primitive(ty)), required))
+        .collect();
+    if have != want {
+        return Err(format!(
+            "table {} schema differs from this build: expected {want:?}, got {have:?}",
+            table.identifier()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

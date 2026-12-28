@@ -636,14 +636,14 @@ impl IcebergConfig {
 
     /// `<storage path>/<database>/evals/<table>`; `None` without a storage path.
     pub fn eval_table_location(&self, table: &str) -> Option<String> {
+        self.eval_dir().map(|dir| format!("{dir}{table}"))
+    }
+
+    /// `<storage path>/<database>/evals/`, the reader's allow-list entry for eval tables.
+    pub fn eval_dir(&self) -> Option<String> {
         let root = self.warehouse.trim_end_matches('/');
-        (!root.is_empty()).then(|| {
-            format!(
-                "{root}/{}/{}/{table}",
-                self.namespace,
-                TableType::EvalTables.dir()
-            )
-        })
+        (!root.is_empty())
+            .then(|| format!("{root}/{}/{}/", self.namespace, TableType::EvalTables.dir()))
     }
 
     /// For the startup log: a remote catalog URI may carry credentials, so only sqlite is shown.

@@ -36,3 +36,7 @@ pub(crate) mod writer;
 #[cfg(all(test, feature = "duckdb-engine"))]
 #[path = "tests/query_snapshot.rs"]
 mod query_snapshot_tests;
+
+#[cfg(all(test, feature = "duckdb-engine"))]
+#[path = "tests/eval_read.rs"]
+mod eval_read_tests;

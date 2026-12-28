@@ -2512,6 +2512,7 @@ async fn iceberg_writer_and_query_agree_on_schema_versions() {
         let reader = DuckDbEngine::new(Source::Iceberg {
             catalog,
             table: ident(),
+            eval_dir: None,
         })
         .await;
         if version == Some("V2") {
