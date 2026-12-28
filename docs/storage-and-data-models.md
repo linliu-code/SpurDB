@@ -162,11 +162,11 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning and keeps writing traces. Plain Parquet mode has no eval tables.
 
-Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts with another writer returns to SpurDB instead of being retried by the Iceberg library. Eval writes are not served yet; when they are, each one commits to one table in one Iceberg commit, and an edit that must not lose a concurrent change re-checks its precondition after a conflict.
+Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts with another writer returns to SpurDB instead of being retried by the Iceberg library. Each eval write commits to one table in one Iceberg commit, and an edit that must not lose a concurrent change re-checks its precondition after a conflict.
 
 ### Scores
 
-`scores` keeps one row per score write; nothing is rewritten. The write routes are not served yet. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates. A `DELETE` row is written without reading the score, so it carries only `score_id`, `op`, `revision` (0), `content_hash` and `written_at`; every other column is null.
+`scores` keeps one row per score write; nothing is rewritten. The writer serves `POST /api/v1/scores`, `PATCH /api/v1/scores/{score_id}` (with `if_revision`; the body replaces the score's content) and `DELETE /api/v1/scores/{score_id}`, and answers `501` in Parquet mode. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates. A `DELETE` row is written without reading the score, so it carries only `score_id`, `op`, `revision` (0), `content_hash` and `written_at`; every other column is null.
 
 | Column | Type | Description |
 |---|---|---|
