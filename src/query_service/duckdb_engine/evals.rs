@@ -100,7 +100,7 @@ impl Relation {
     fn empty(name: &str, columns: &[Column]) -> Self {
         let shape = format!("SELECT {} WHERE false", select(columns, |_| "NULL".into()));
         Self {
-            view: view_name(name),
+            view: evals::rows_view(name),
             body: shape.clone(),
             shape,
             paths: Vec::new(),
@@ -115,7 +115,7 @@ impl Relation {
             select(columns, |_| "NULL".into())
         );
         Self {
-            view: view_name(name),
+            view: evals::rows_view(name),
             body: shape.clone(),
             shape,
             paths: Vec::new(),
@@ -124,9 +124,18 @@ impl Relation {
     }
 }
 
-/// Internal: the SQL gate exposes eval tables only through vetted expansions of this view.
-pub(crate) fn view_name(table: &str) -> String {
-    format!("{table}_rows")
+/// Parquet mode has no catalog, so every eval table fails the queries that read it.
+pub(crate) fn parquet_set() -> Arc<[Relation]> {
+    evals::EVAL_TABLES
+        .iter()
+        .map(|(name, columns)| {
+            Relation::unavailable(
+                name,
+                columns(),
+                "eval tables need the Iceberg table format".into(),
+            )
+        })
+        .collect()
 }
 
 impl EvalSet {

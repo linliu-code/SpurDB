@@ -305,6 +305,13 @@ impl EvalStore {
             .map_err(|e| ScoreError::Busy(format!("load {}: {e}", self.scores)))
     }
 
+    /// The writer's resolution of one score: its revision, `None` if deleted or never created.
+    #[cfg(test)]
+    pub(crate) async fn resolved(&self, score_id: &str) -> Result<Option<i64>, ScoreError> {
+        let state = current(&self.load().await?, score_id).await?;
+        Ok(state.revision.filter(|_| !state.deleted))
+    }
+
     /// Appends one `CREATE` row per item with no read; returns the score ids in request order.
     pub(crate) async fn create(
         &self,

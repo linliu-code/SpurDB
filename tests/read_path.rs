@@ -1320,7 +1320,7 @@ async fn query_parameters_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_tables_returns_traces_with_its_schema() {
+async fn get_tables_returns_traces_and_scores_with_their_schemas() {
     use arrow::array::{Array, AsArray};
     let url = serve("flight-tables").await;
     let mut c = client(&url, "pk1", "sk1").await.expect("auth");
@@ -1332,13 +1332,18 @@ async fn get_tables_returns_traces_with_its_schema() {
         .await
         .expect("get_tables");
     let b = fetch(&mut c, info).await;
-    assert_eq!(count(&b), 1);
+    assert_eq!(count(&b), 2);
     let b = &b[0];
-    assert!(b.column(0).is_null(0) && b.column(1).is_null(0));
-    assert_eq!(b.column(2).as_string::<i32>().value(0), "traces");
-    let ipc = b.column(4).as_binary::<i32>().value(0).to_vec();
-    let schema = arrow::datatypes::Schema::try_from(IpcMessage(ipc.into())).unwrap();
-    assert!(schema.field_with_name("span_id").is_ok(), "{schema:?}");
+    for (row, (name, column)) in [("scores", "revision"), ("traces", "span_id")]
+        .iter()
+        .enumerate()
+    {
+        assert!(b.column(0).is_null(row) && b.column(1).is_null(row));
+        assert_eq!(b.column(2).as_string::<i32>().value(row), *name);
+        let ipc = b.column(4).as_binary::<i32>().value(row).to_vec();
+        let schema = arrow::datatypes::Schema::try_from(IpcMessage(ipc.into())).unwrap();
+        assert!(schema.field_with_name(column).is_ok(), "{name}: {schema:?}");
+    }
 }
 
 async fn raw_do_get(c: &mut Client, ticket: Ticket) -> Vec<u8> {

@@ -521,17 +521,28 @@ impl FlightSqlService for ReadService {
     ) -> Result<Response<DoGetStream>, Status> {
         let started = Instant::now();
         let mut b = query.into_builder();
-        let table_schema = if b.include_schema() {
-            self.planned_schema(&format!("SELECT * FROM {TABLE}"))
-                .await
-                .map_err(|(_, e)| fail(METADATA, started, e))?
-        } else {
-            Arc::new(Schema::empty())
-        };
+        for name in self.engine.relations() {
+            let table_schema = if !b.include_schema() {
+                Arc::new(Schema::empty())
+            } else {
+                match self.planned_schema(&format!("SELECT * FROM {name}")).await {
+                    Ok(schema) => schema,
+                    Err((_, e)) if name == TABLE || matches!(e, ReadError::Limit(_)) => {
+                        return Err(fail(METADATA, started, e))
+                    }
+                    // An eval table that cannot be read must not hide the traces listing.
+                    Err((_, e)) => {
+                        tracing::warn!(error = %e, "{name} left out of the table listing");
+                        continue;
+                    }
+                }
+            };
+            b.append("", "", name, TABLE_TYPE, &table_schema)
+                .map_err(internal)?;
+        }
         let built = b
-            .append("", "", TABLE, TABLE_TYPE, &table_schema)
+            .build()
             .map_err(internal)
-            .and_then(|()| b.build().map_err(internal))
             .and_then(null_catalog_and_schema);
         meta(started, built.map(one_batch))
     }
@@ -921,6 +932,68 @@ mod tests {
         );
         let seen = engine.seen();
         assert!(seen[0].contains(WRAPPED), "{seen:?}");
+    }
+
+    /// Serves `scores` too; its schema fails to plan when the table cannot be read.
+    struct WithScores {
+        readable: bool,
+        busy: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl QueryEngine for WithScores {
+        async fn schema(&self, sql: &str) -> Result<SchemaRef, ReadError> {
+            if sql.contains("scores_rows") && self.busy {
+                return Err(LimitError::Busy.into());
+            }
+            if sql.contains("scores_rows") && !self.readable {
+                return Err(ReadError::Internal("unavailable".into()));
+            }
+            Ok(planned())
+        }
+        async fn query(&self, _: &str) -> Result<QueryResult, ReadError> {
+            unreachable!("unit tests never execute")
+        }
+        async fn explain(&self, _: &str) -> Result<String, ReadError> {
+            unreachable!("unit tests never explain")
+        }
+        fn relations(&self) -> Vec<&'static str> {
+            vec!["traces", "scores"]
+        }
+    }
+
+    #[tokio::test]
+    async fn get_tables_lists_scores_unless_it_cannot_be_read() {
+        use arrow::array::AsArray;
+        for (readable, want) in [(true, vec!["scores", "traces"]), (false, vec!["traces"])] {
+            let engine = WithScores {
+                readable,
+                busy: false,
+            };
+            let svc = ReadService::new(Arc::new(engine), Limits::default());
+            let names: Vec<String> = get_tables(&svc, tables(true))
+                .await
+                .iter()
+                .flat_map(|b| {
+                    let c = b.column(2).as_string::<i32>();
+                    (0..b.num_rows())
+                        .map(|i| c.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(names, want, "readable: {readable}");
+        }
+        let busy = WithScores {
+            readable: true,
+            busy: true,
+        };
+        let svc = ReadService::new(Arc::new(busy), Limits::default());
+        let err = svc
+            .do_get_tables(tables(true), as_key(Ticket::default(), A))
+            .await
+            .err()
+            .expect("a busy server fails the listing rather than leaving scores out");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
     }
 
     #[tokio::test]

@@ -35,4 +35,8 @@ pub trait QueryEngine: Send + Sync {
     async fn query(&self, sql: &str) -> Result<QueryResult, ReadError>;
     /// Client-visible: no engine name, no storage path.
     async fn explain(&self, sql: &str) -> Result<String, ReadError>;
+    /// The relations a client can list; `traces_latest` is a view of `traces`, not listed.
+    fn relations(&self) -> Vec<&'static str> {
+        vec!["traces"]
+    }
 }

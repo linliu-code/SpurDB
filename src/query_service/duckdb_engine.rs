@@ -203,7 +203,10 @@ fn plan_schema(
 
 enum View {
     Iceberg(Arc<Published>, Arc<[Relation]>),
-    Parquet { glob: String },
+    Parquet {
+        glob: String,
+        evals: Arc<[Relation]>,
+    },
 }
 
 /// Binding a view reads its table's metadata, so a query binds only the eval tables it names
@@ -262,7 +265,7 @@ impl View {
     fn sql(&self, conn: &duckdb::Connection) -> Result<String, ReadError> {
         let body = match self {
             Self::Iceberg(published, _) => published.body.clone(),
-            Self::Parquet { glob } => {
+            Self::Parquet { glob, .. } => {
                 let files: i64 = conn
                     .query_row(
                         &format!("SELECT count(*) FROM glob('{}')", quote(glob)),
@@ -294,15 +297,19 @@ impl View {
         Ok(format!("CREATE OR REPLACE TEMP VIEW traces AS {body};"))
     }
 
+    fn evals(&self) -> &[Relation] {
+        match self {
+            Self::Iceberg(_, evals) | Self::Parquet { evals, .. } => evals,
+        }
+    }
+
     fn bind(&self, conn: &duckdb::Connection, query: &str) -> Result<(), ReadError> {
         let mut sql = self.sql(conn)?;
-        if let Self::Iceberg(_, evals) = self {
-            for r in named(evals, query) {
-                sql.push_str(&format!(
-                    "CREATE OR REPLACE TEMP VIEW {} AS {};",
-                    r.view, r.body
-                ));
-            }
+        for r in named(self.evals(), query) {
+            sql.push_str(&format!(
+                "CREATE OR REPLACE TEMP VIEW {} AS {};",
+                r.view, r.body
+            ));
         }
         conn.execute_batch(&sql).map_err(engine_err)
     }
@@ -598,7 +605,19 @@ fn strip_estimates(plan: &str) -> String {
 }
 
 /// Anything path- or engine-shaped that survives is `Internal`: the plan is client-visible.
-fn redact(plan: &str, hide: &[&str], location: &str, sql: &str) -> Result<String, ReadError> {
+/// A plan does not say which table a scan reads, so one that reads an eval table names none.
+fn redact(
+    plan: &str,
+    hide: &[&str],
+    location: &str,
+    sql: &str,
+    traces_only: bool,
+) -> Result<String, ReadError> {
+    let (table, scan) = if traces_only {
+        ("traces", "SCAN traces")
+    } else {
+        ("table", "SCAN")
+    };
     let mut prefixes: Vec<String> = hide
         .iter()
         .chain([&location])
@@ -614,13 +633,13 @@ fn redact(plan: &str, hide: &[&str], location: &str, sql: &str) -> Result<String
     for p in &prefixes {
         while let Some(at) = out.find(p.as_str()) {
             let end = out[at..].find(ends_path).map_or(out.len(), |n| at + n);
-            out.replace_range(at..end, "traces");
+            out.replace_range(at..end, table);
         }
     }
     for f in SCAN_FUNCTIONS {
         // ASCII uppercasing keeps byte offsets.
         while let Some(at) = out.to_ascii_uppercase().find(f) {
-            out.replace_range(at..at + f.len(), "SCAN traces");
+            out.replace_range(at..at + f.len(), scan);
         }
     }
     let lower = out.to_lowercase();
@@ -881,6 +900,7 @@ impl DuckDbEngine {
             }
             Backing::Parquet { location } => Ok(View::Parquet {
                 glob: format!("{location}/date=*/traces-*.parquet"),
+                evals: evals::parquet_set(),
             }),
         }
     }
@@ -960,6 +980,16 @@ impl QueryEngine for DuckDbEngine {
         Ok(QueryResult { schema, batches })
     }
 
+    fn relations(&self) -> Vec<&'static str> {
+        let evals = match &self.source {
+            Backing::Iceberg(..) => crate::common::evals::EVAL_TABLES,
+            Backing::Parquet { .. } => &[],
+        };
+        std::iter::once("traces")
+            .chain(evals.iter().map(|(name, _)| *name))
+            .collect()
+    }
+
     async fn explain(&self, sql: &str) -> Result<String, ReadError> {
         // Held across the await: a dropped caller interrupts the plan.
         let (job, _interrupt) = self.job().await?;
@@ -969,7 +999,8 @@ impl QueryEngine for DuckDbEngine {
         tokio::task::spawn_blocking(move || {
             let hide: Vec<&str> = job.hide.iter().map(String::as_str).collect();
             let plan = explain_plan(job.live.conn(), &sql, &job.view, &hide);
-            let _ = tx.send(plan.and_then(|p| redact(&p, &hide, &location, &sql)));
+            let traces_only = named(job.view.evals(), &sql).next().is_none();
+            let _ = tx.send(plan.and_then(|p| redact(&p, &hide, &location, &sql, traces_only)));
         });
         rx.await
             .map_err(|_| ReadError::Internal("query thread exited before its plan".into()))?
@@ -1333,7 +1364,7 @@ mod tests {
 
     fn redacted_for(plan: &str, sql: &str) -> Result<String, ReadError> {
         let meta = format!("{LOC}/metadata/00001-abc.metadata.json");
-        redact(plan, &[&meta, LOC], &format!("file://{LOC}"), sql)
+        redact(plan, &[&meta, LOC], &format!("file://{LOC}"), sql, true)
     }
 
     #[test]

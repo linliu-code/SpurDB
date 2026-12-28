@@ -16,6 +16,12 @@ pub const EVAL_TABLES: &[(&str, Columns)] = &[(SCORES, scores_columns)];
 
 pub type Columns = fn() -> &'static [Column];
 
+/// The engine's view of a table's stored rows; the SQL gate resolves over it and never
+/// lets a query name it.
+pub fn rows_view(table: &str) -> String {
+    format!("{table}_rows")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
     Str,

@@ -240,3 +240,304 @@ async fn the_eval_directory_does_not_open_its_siblings() {
     let sql = format!("SELECT * FROM read_csv('{}')", secret.display());
     assert!(query(&engine, &sql).await.is_err(), "{sql}");
 }
+
+fn content(value: f64) -> crate::writer::evals::scores::Content {
+    parse_create(&serde_json::json!({
+        "name": "accuracy",
+        "value_type": "NUMERIC",
+        "numeric_value": value,
+        "subject_type": "TRACE",
+        "subject_id": "t1",
+        "source": "HUMAN",
+    }))
+    .unwrap()
+    .1
+}
+
+/// A writer whose clock reads `micros`, as a second writer process with a skewed clock would.
+async fn writer_at(w: &Warehouse, micros: i64) -> EvalStore {
+    w.scores().await.with_clock(Arc::new(move || micros))
+}
+
+/// Through the SQL gate, as a Flight SQL client's query runs.
+async fn gated(engine: &DuckDbEngine, sql: &str) -> Result<Vec<String>, ReadError> {
+    match crate::query_service::sql_policy::validate(sql)? {
+        crate::query_service::sql_policy::Checked::Query(scoped) => query(engine, &scoped).await,
+        other => panic!("{other:?}"),
+    }
+}
+
+const RESOLVED: &str = "SELECT score_id || ' r' || revision || ' v' || numeric_value || ' c' || \
+     epoch_ms(created_at) || ' u' || epoch_ms(updated_at) FROM scores ORDER BY score_id";
+
+/// Each score is the design §12 S1 case named beside it; the clock values are microseconds.
+async fn histories(w: &Warehouse) {
+    let (t1, t2, t3) = (1_000_000, 2_000_000, 3_000_000);
+    // A replayed create, stamped after the update, must not win (newest-wins would read 0.1).
+    writer_at(w, t1)
+        .await
+        .create(vec![(Some("late-replay".into()), content(0.1))])
+        .await
+        .unwrap();
+    writer_at(w, t2)
+        .await
+        .update("late-replay", 1, content(0.2))
+        .await
+        .unwrap();
+    writer_at(w, t3)
+        .await
+        .create(vec![(Some("late-replay".into()), content(0.1))])
+        .await
+        .unwrap();
+    // A replay from a writer whose clock is behind the original create: still the update,
+    // and created_at moves earlier, never later (earliest-row-wins would read 0.1).
+    writer_at(w, t2)
+        .await
+        .create(vec![(Some("early-replay".into()), content(0.1))])
+        .await
+        .unwrap();
+    writer_at(w, t3)
+        .await
+        .update("early-replay", 1, content(0.2))
+        .await
+        .unwrap();
+    writer_at(w, t1)
+        .await
+        .create(vec![(Some("early-replay".into()), content(0.1))])
+        .await
+        .unwrap();
+    // The newer revision carries the older clock (ordering updates by clock would read 0.2).
+    writer_at(w, t1)
+        .await
+        .create(vec![(Some("skewed-update".into()), content(0.1))])
+        .await
+        .unwrap();
+    writer_at(w, t3)
+        .await
+        .update("skewed-update", 1, content(0.2))
+        .await
+        .unwrap();
+    writer_at(w, t2)
+        .await
+        .update("skewed-update", 2, content(0.3))
+        .await
+        .unwrap();
+    // Creates only, with different content, the later clock committed first: the earliest
+    // create wins (newest-create-wins would read 0.2).
+    writer_at(w, t2)
+        .await
+        .create(vec![(Some("creates-only".into()), content(0.2))])
+        .await
+        .unwrap();
+    writer_at(w, t1)
+        .await
+        .create(vec![(Some("creates-only".into()), content(0.1))])
+        .await
+        .unwrap();
+    // A create retried by one writer is one logical score, and keeps its created_at.
+    let retry = writer_at(w, t1).await;
+    for _ in 0..2 {
+        retry
+            .create(vec![(Some("retried".into()), content(0.5))])
+            .await
+            .unwrap();
+    }
+    // Deleted, then a late create arrives: stays deleted.
+    let w1 = writer_at(w, t1).await;
+    w1.create(vec![(Some("deleted".into()), content(0.1))])
+        .await
+        .unwrap();
+    w1.delete("deleted").await.unwrap();
+    writer_at(w, t3)
+        .await
+        .create(vec![(Some("deleted".into()), content(0.1))])
+        .await
+        .unwrap();
+    // A delete of an id with no create hides a later create of it.
+    w1.delete("never-created").await.unwrap();
+    writer_at(w, t2)
+        .await
+        .create(vec![(Some("never-created".into()), content(0.1))])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scores_resolve_by_row_kind_and_revision_never_by_clock() {
+    let w = Warehouse::new("resolve", true).await;
+    histories(&w).await;
+    let engine = w.engine().await;
+    assert_eq!(
+        gated(&engine, RESOLVED).await.unwrap(),
+        [
+            "creates-only r1 v0.1 c1000 u1000",
+            "early-replay r2 v0.2 c1000 u3000",
+            "late-replay r2 v0.2 c1000 u2000",
+            "retried r1 v0.5 c1000 u1000",
+            "skewed-update r3 v0.3 c1000 u2000",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sql_relation_resolves_every_score_as_the_writer_does() {
+    let w = Warehouse::new("parity", true).await;
+    histories(&w).await;
+    let store = w.scores().await;
+    let engine = w.engine().await;
+    let ids = query(
+        &engine,
+        "SELECT DISTINCT score_id FROM scores_rows ORDER BY score_id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 7);
+    for id in ids {
+        let sql = format!("SELECT revision FROM scores WHERE score_id = '{id}'");
+        let read = gated(&engine, &sql).await.unwrap();
+        let writer = store.resolved(&id).await.unwrap().map(|r| r.to_string());
+        assert_eq!(read.first().cloned(), writer, "{id}");
+        assert!(read.len() <= 1, "{id}: {read:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scores_join_traces_and_hide_their_stored_rows() {
+    let w = Warehouse::new("relation", true).await;
+    create(&w.scores().await, "a", 0.5).await;
+    let engine = w.engine().await;
+    assert_eq!(engine.relations(), ["traces", "scores"]);
+    let crate::query_service::sql_policy::Checked::Query(all) =
+        crate::query_service::sql_policy::validate("SELECT * FROM scores").unwrap()
+    else {
+        unreachable!()
+    };
+    let schema = engine.schema(&all).await.unwrap();
+    let columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(&columns[..3], ["score_id", "name", "value_type"]);
+    assert_eq!(&columns[14..], ["revision", "created_at", "updated_at"]);
+    assert!(!columns.contains(&"op") && !columns.contains(&"content_hash"));
+    assert_eq!(
+        gated(
+            &engine,
+            "SELECT count(*) FROM scores s LEFT JOIN traces_latest t ON t.trace_id = s.trace_id"
+        )
+        .await
+        .unwrap(),
+        ["1"]
+    );
+    for sql in [
+        "SELECT * FROM scores_rows",
+        "WITH scores_rows AS (SELECT 1 AS x) SELECT * FROM scores",
+        "WITH scores AS (SELECT 1 AS x) SELECT * FROM scores",
+    ] {
+        assert!(
+            matches!(gated(&engine, sql).await, Err(ReadError::Rejected(_))),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_iceberg_scores_fail_cleanly_and_traces_still_read() {
+    let w = Warehouse::new("parquet", true).await;
+    let engine = DuckDbEngine::new(Source::Parquet {
+        location: w.dir.display().to_string(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.relations(), ["traces"]);
+    let err = gated(&engine, "SELECT count(*) FROM scores")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("eval table scores is unavailable"),
+        "{err}"
+    );
+    assert_eq!(
+        gated(&engine, "SELECT count(*) FROM traces").await.unwrap(),
+        ["0"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_names_no_table_for_a_scan_it_cannot_attribute() {
+    let w = Warehouse::new("explain", true).await;
+    create(&w.scores().await, "a", 0.5).await;
+    let engine = w.engine().await;
+    let explain = |sql: &str| match crate::query_service::sql_policy::validate(sql).unwrap() {
+        crate::query_service::sql_policy::Checked::Explain(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let both = engine
+        .explain(&explain(
+            "EXPLAIN SELECT s.score_id FROM scores s JOIN traces t ON t.trace_id = s.trace_id",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(both.matches("SCAN").count(), 2, "{both}");
+    assert!(!both.contains("traces"), "{both}");
+    let traces = engine
+        .explain(&explain("EXPLAIN SELECT count(*) FROM traces"))
+        .await
+        .unwrap();
+    assert!(traces.contains("SCAN traces"), "{traces}");
+}
+
+/// Rows the writer cannot produce, resolved by the relation's SQL over a hand-built table.
+#[test]
+fn ties_break_by_content_hash_and_an_update_without_a_create_is_hidden() {
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    let columns: Vec<String> = evals::scores_columns()
+        .iter()
+        .map(|&(name, ty, _)| {
+            let ty = match ty {
+                evals::ColumnType::Str => "VARCHAR",
+                evals::ColumnType::F64 => "DOUBLE",
+                evals::ColumnType::Bool => "BOOLEAN",
+                evals::ColumnType::I64 => "BIGINT",
+                evals::ColumnType::Timestamptz => "TIMESTAMPTZ",
+            };
+            format!("{name} {ty}")
+        })
+        .collect();
+    conn.execute_batch(&format!(
+        "CREATE TABLE scores_rows ({});",
+        columns.join(", ")
+    ))
+    .unwrap();
+    let row = |id: &str, op: &str, revision: i64, value: f64, hash: &str, at: &str| {
+        conn.execute(
+            "INSERT INTO scores_rows (score_id, op, revision, numeric_value, content_hash, written_at) \
+             VALUES (?, ?, ?, ?, ?, ?::TIMESTAMPTZ)",
+            duckdb::params![id, op, revision, value, hash, at],
+        )
+        .unwrap();
+    };
+    row("tie", "CREATE", 1, 0.2, "b", "2026-01-01 00:00:01+00");
+    row("tie", "CREATE", 1, 0.1, "a", "2026-01-01 00:00:01+00");
+    row(
+        "orphan-update",
+        "UPDATE",
+        2,
+        0.5,
+        "c",
+        "2026-01-01 00:00:01+00",
+    );
+    let crate::query_service::sql_policy::Checked::Query(sql) =
+        crate::query_service::sql_policy::validate(
+            "SELECT score_id || ' v' || numeric_value FROM scores ORDER BY score_id",
+        )
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let got: Vec<String> = conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got, ["tie v0.1"]);
+}

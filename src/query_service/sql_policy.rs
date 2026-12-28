@@ -1,7 +1,7 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engine-independent read gate: SELECT-only over `traces` and `traces_latest`.
+//! Engine-independent read gate: SELECT-only over `traces`, `traces_latest` and `scores`.
 //! The only write guard: DuckDB can write inside the table's location.
 //! Never import `query_service::duckdb_engine` from here.
 
@@ -18,6 +18,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::ReadError;
+use crate::common::evals;
 
 // The consumer contract (docs/configurations.md); extend deliberately.
 const ALLOWED_FUNCTIONS: &[&str] = &[
@@ -102,6 +103,31 @@ fn latest_query() -> Query {
     )
 }
 
+/// `scores`: one row per `score_id`, resolved by row kind (design §4.4), never by clock
+/// alone: the highest-revision `UPDATE`, else the earliest `CREATE` (ties by content hash).
+/// A `DELETE` row, or no `CREATE`, hides the score.
+fn scores_query() -> Query {
+    parse_query(&format!(
+        "SELECT score_id, name, value_type, numeric_value, boolean_value, categorical_value, \
+         explanation, metadata, subject_type, subject_id, trace_id, source, evaluator_name, \
+         evaluator_version, revision, created_at, written_at AS updated_at \
+         FROM (SELECT *, \
+         min(CASE WHEN op = 'CREATE' THEN written_at END) OVER (PARTITION BY score_id) AS created_at, \
+         count(CASE WHEN op = 'DELETE' THEN 1 END) OVER (PARTITION BY score_id) AS deletes, \
+         row_number() OVER (PARTITION BY score_id \
+         ORDER BY CASE WHEN op = 'UPDATE' THEN revision ELSE 0 END DESC, written_at, content_hash) AS pick \
+         FROM {}) AS r \
+         WHERE pick = 1 AND deletes = 0 AND created_at IS NOT NULL",
+        evals::rows_view(evals::SCORES)
+    ))
+}
+
+/// Names a query may not give a CTE: the relations, and the views their expansions read.
+fn reserved(name: &str) -> bool {
+    matches!(name, "traces" | "traces_latest" | evals::SCORES)
+        || name == evals::rows_view(evals::SCORES)
+}
+
 fn parse_query(sql: &str) -> Query {
     let mut statements =
         Parser::parse_sql(&GenericDialect {}, sql).expect("generated filter SQL must parse");
@@ -117,6 +143,7 @@ struct Scoper {
     pending_withs: Vec<Option<With>>,
     traces_query: Query,
     latest_query: Query,
+    scores_query: Query,
 }
 
 impl Scoper {
@@ -171,7 +198,7 @@ impl VisitorMut for Scoper {
                     ));
                 }
                 let name = cte.alias.name.value.to_ascii_lowercase();
-                if name == "traces" || name == "traces_latest" {
+                if reserved(&name) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "a CTE cannot be named {name}"
                     )));
@@ -277,8 +304,14 @@ impl VisitorMut for Scoper {
                         "qualified table references are not allowed: {name}"
                     )));
                 };
-                let latest = ident.value.eq_ignore_ascii_case("traces_latest");
-                if latest || ident.value.eq_ignore_ascii_case("traces") {
+                let relation = ident.value.to_ascii_lowercase();
+                let scoped = match relation.as_str() {
+                    "traces" => Some(&self.traces_query),
+                    "traces_latest" => Some(&self.latest_query),
+                    evals::SCORES => Some(&self.scores_query),
+                    _ => None,
+                };
+                if let Some(scoped) = scoped {
                     // The Derived replacement would silently drop these.
                     if !with_hints.is_empty()
                         || version.is_some()
@@ -289,22 +322,17 @@ impl VisitorMut for Scoper {
                         || !index_hints.is_empty()
                     {
                         return ControlFlow::Break(ReadError::Rejected(format!(
-                            "unsupported modifiers on traces: {name}"
+                            "unsupported modifiers on {name}"
                         )));
                     }
                     let table_alias = alias.clone().unwrap_or_else(|| traces_alias(&ident.value));
-                    let scoped = if latest {
-                        &self.latest_query
-                    } else {
-                        &self.traces_query
-                    };
                     *table_factor = TableFactor::Derived {
                         lateral: false,
                         subquery: Box::new(scoped.clone()),
                         alias: Some(table_alias),
                         sample: None,
                     };
-                } else if !self.cte_in_scope(&ident.value.to_ascii_lowercase()) {
+                } else if !self.cte_in_scope(&relation) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "unknown relation: {name}"
                     )));
@@ -328,7 +356,7 @@ pub enum Checked {
     Explain(String),
 }
 
-/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` expanded.
+/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` and `scores` expanded.
 pub fn validate(sql: &str) -> Result<Checked, ReadError> {
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|e| ReadError::InvalidQuery(e.to_string()))?;
@@ -388,6 +416,7 @@ fn scope(mut query: Box<Query>) -> Result<String, ReadError> {
         pending_withs: Vec::new(),
         traces_query: traces_query(),
         latest_query: latest_query(),
+        scores_query: scores_query(),
     };
     if let ControlFlow::Break(err) = VisitMut::visit(query.as_mut(), &mut scoper) {
         return Err(err);
@@ -810,6 +839,24 @@ mod tests {
         ok("SELECT traces_latest.span_id FROM traces_latest");
         ok("SELECT l.span_id FROM traces_latest l JOIN traces t ON t.span_id = l.span_id");
         ok("SELECT count(*) FROM TRACES_LATEST");
+    }
+
+    #[test]
+    fn scores_resolve_over_their_stored_rows_which_no_query_can_name() {
+        let out =
+            ok("SELECT s.score_id FROM scores s JOIN traces_latest t ON t.trace_id = s.trace_id");
+        assert!(out.contains("FROM scores_rows) AS r"), "{out}");
+        assert!(out.contains(") s JOIN"), "{out}");
+        ok("SELECT scores.revision FROM scores");
+        for sql in [
+            "SELECT * FROM scores_rows",
+            "SELECT * FROM main.scores",
+            "WITH scores AS (SELECT 1) SELECT * FROM scores",
+            "WITH scores_rows AS (SELECT 1) SELECT * FROM scores",
+            "SELECT * FROM scores TABLESAMPLE (10 PERCENT)",
+        ] {
+            rejected(sql);
+        }
     }
 
     #[test]
