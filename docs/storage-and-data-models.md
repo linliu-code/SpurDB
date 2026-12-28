@@ -166,7 +166,7 @@ Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts w
 
 ### Scores
 
-`scores` keeps one row per score write; nothing is rewritten. The write routes are not served yet. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates.
+`scores` keeps one row per score write; nothing is rewritten. The write routes are not served yet. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates. A `DELETE` row is written without reading the score, so it carries only `score_id`, `op`, `revision` (0), `content_hash` and `written_at`; every other column is null.
 
 | Column | Type | Description |
 |---|---|---|
