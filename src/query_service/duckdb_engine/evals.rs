@@ -31,7 +31,16 @@ pub(crate) struct EvalSet {
     allowed: Vec<String>,
     current: Mutex<Option<Arc<[Relation]>>>,
     reload_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    after_load: Mutex<Option<AfterLoad>>,
 }
+
+/// Runs once, after the next reload loads the named table: a refresh held back mid-set.
+#[cfg(test)]
+pub(crate) type AfterLoad = (
+    &'static str,
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+);
 
 /// The engine's allow-list entries for eval tables, fixed before its configuration locks.
 /// With a storage path that is the eval directory, so tables created later are readable.
@@ -146,7 +155,17 @@ impl EvalSet {
             allowed,
             current: Mutex::default(),
             reload_lock: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            after_load: Mutex::default(),
         }
+    }
+
+    /// Under the reload lock, so a background reload cannot take the hook.
+    #[cfg(test)]
+    pub(crate) async fn reload_holding(&self, hook: AfterLoad) -> Arc<[Relation]> {
+        let _guard = self.reload_lock.lock().await;
+        *self.after_load.lock().unwrap() = Some(hook);
+        self.reload_locked().await
     }
 
     pub fn current(&self) -> Arc<[Relation]> {
@@ -177,6 +196,10 @@ impl EvalSet {
     /// tables it could not load read as unavailable until a reload succeeds.
     pub async fn reload(&self) -> Arc<[Relation]> {
         let _guard = self.reload_lock.lock().await;
+        self.reload_locked().await
+    }
+
+    async fn reload_locked(&self) -> Arc<[Relation]> {
         let previous = self.current.lock().unwrap().clone();
         let mut set = Vec::with_capacity(evals::EVAL_TABLES.len());
         for (name, columns) in evals::EVAL_TABLES {
@@ -188,6 +211,19 @@ impl EvalSet {
                         return previous;
                     }
                     set.push(Relation::unavailable(name, columns(), error));
+                }
+            }
+            #[cfg(test)]
+            {
+                let hook = {
+                    let mut slot = self.after_load.lock().unwrap();
+                    match slot.as_ref() {
+                        Some((table, _)) if table == name => slot.take(),
+                        _ => None,
+                    }
+                };
+                if let Some((_, hook)) = hook {
+                    hook.await;
                 }
             }
         }

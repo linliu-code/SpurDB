@@ -749,6 +749,15 @@ impl DuckDbEngine {
         }
     }
 
+    /// Reloads the eval set, running `hook` once right after `table` loads.
+    #[cfg(test)]
+    pub(crate) async fn reload_evals_holding(&self, hook: evals::AfterLoad) {
+        let Backing::Iceberg(_, set) = &self.source else {
+            panic!("eval tables need the Iceberg table format");
+        };
+        set.reload_holding(hook).await;
+    }
+
     pub async fn new(source: Source) -> Result<Self, ReadError> {
         let (source, location, allowed, allowed_evals) = match source {
             Source::Iceberg {
@@ -982,11 +991,11 @@ impl QueryEngine for DuckDbEngine {
 
     fn relations(&self) -> Vec<&'static str> {
         let evals = match &self.source {
-            Backing::Iceberg(..) => crate::common::evals::EVAL_TABLES,
+            Backing::Iceberg(..) => crate::common::evals::RELATIONS,
             Backing::Parquet { .. } => &[],
         };
         std::iter::once("traces")
-            .chain(evals.iter().map(|(name, _)| *name))
+            .chain(evals.iter().copied())
             .collect()
     }
 

@@ -1320,7 +1320,7 @@ async fn query_parameters_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_tables_returns_traces_and_scores_with_their_schemas() {
+async fn get_tables_returns_traces_and_the_eval_relations_with_their_schemas() {
     use arrow::array::{Array, AsArray};
     let url = serve("flight-tables").await;
     let mut c = client(&url, "pk1", "sk1").await.expect("auth");
@@ -1332,12 +1332,18 @@ async fn get_tables_returns_traces_and_scores_with_their_schemas() {
         .await
         .expect("get_tables");
     let b = fetch(&mut c, info).await;
-    assert_eq!(count(&b), 2);
+    let listed = [
+        ("dataset_item_revisions", "revision_id"),
+        ("dataset_items", "updated_at"),
+        ("dataset_version_items", "item_revision_id"),
+        ("dataset_versions", "item_count"),
+        ("datasets", "name"),
+        ("scores", "revision"),
+        ("traces", "span_id"),
+    ];
+    assert_eq!(count(&b), listed.len());
     let b = &b[0];
-    for (row, (name, column)) in [("scores", "revision"), ("traces", "span_id")]
-        .iter()
-        .enumerate()
-    {
+    for (row, (name, column)) in listed.iter().enumerate() {
         assert!(b.column(0).is_null(row) && b.column(1).is_null(row));
         assert_eq!(b.column(2).as_string::<i32>().value(row), *name);
         let ipc = b.column(4).as_binary::<i32>().value(row).to_vec();

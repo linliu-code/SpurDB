@@ -22,6 +22,16 @@ pub const EVAL_TABLES: &[(&str, Columns)] = &[
     (SCORES, scores_columns),
 ];
 
+/// The SQL relations over the eval tables, in the order a client lists them.
+pub const RELATIONS: &[&str] = &[
+    DATASETS,
+    DATASET_ITEMS,
+    "dataset_item_revisions",
+    DATASET_VERSIONS,
+    "dataset_version_items",
+    SCORES,
+];
+
 pub fn is_eval_table(name: &str) -> bool {
     EVAL_TABLES.iter().any(|(t, _)| *t == name)
 }

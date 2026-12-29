@@ -7,6 +7,9 @@ use crate::common::schema::SchemaVersion;
 use crate::query_service::duckdb_engine::{DuckDbEngine, Source};
 use crate::query_service::engine::QueryEngine;
 use crate::query_service::ReadError;
+use crate::writer::evals::datasets::{
+    parse_dataset_create, parse_dataset_update, parse_item_create, parse_item_update, ItemContent,
+};
 use crate::writer::evals::scores::{parse_create, EvalStore};
 use crate::writer::evals::table::open_eval_table;
 use arrow::array::Array;
@@ -87,6 +90,31 @@ impl Warehouse {
             table.identifier().namespace().clone(),
         )
     }
+}
+
+impl Warehouse {
+    async fn datasets(&self) -> Arc<EvalStore> {
+        for (name, columns) in evals::EVAL_TABLES {
+            let location = self.eval_dir().map(|dir| format!("{dir}{name}"));
+            open_eval_table(self.catalog.as_ref(), NS, name, columns(), location)
+                .await
+                .unwrap();
+        }
+        Arc::new(EvalStore::new(
+            Arc::clone(&self.catalog),
+            NamespaceIdent::new(NS.into()),
+        ))
+    }
+}
+
+fn item(id: &str, input: &str) -> (Option<String>, ItemContent) {
+    parse_item_create(&serde_json::json!({ "item_id": id, "input": input })).unwrap()
+}
+
+fn edit(if_revision: i64, input: &str) -> ItemContent {
+    let body =
+        serde_json::json!({ "if_revision": if_revision, "input": input, "status": "active" });
+    parse_item_update(&body).unwrap().1
 }
 
 async fn create(store: &EvalStore, id: &str, value: f64) {
@@ -413,9 +441,11 @@ async fn scores_join_traces_and_hide_their_stored_rows() {
         engine.relations(),
         [
             "traces",
-            "dataset_versions",
-            "dataset_items",
             "datasets",
+            "dataset_items",
+            "dataset_item_revisions",
+            "dataset_versions",
+            "dataset_version_items",
             "scores"
         ]
     );
@@ -552,4 +582,160 @@ fn ties_break_by_content_hash_and_an_update_without_a_create_is_hidden() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(got, ["tie v0.1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dataset_relations_resolve_items_and_keep_published_versions_fixed() {
+    let w = Warehouse::new("datasets", true).await;
+    let store = w.datasets().await;
+    let golden = parse_dataset_create(&serde_json::json!({ "name": "golden" }))
+        .unwrap()
+        .1;
+    store
+        .create_dataset(Some("d".into()), golden)
+        .await
+        .unwrap();
+    let items = vec![item("a", "q1"), item("b", "q2"), item("c", "q3")];
+    store.add_items("d", items).await.unwrap();
+    store
+        .update_item("d", "a", 1, edit(1, "q1 v2"))
+        .await
+        .unwrap();
+    store.delete_item("d", "c", 1).await.unwrap();
+    let v1 = store
+        .publish("d", Some("first".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(v1, (1, true));
+    store
+        .update_item("d", "a", 2, edit(2, "q1 v3"))
+        .await
+        .unwrap();
+    let archive = serde_json::json!({ "if_revision": 1, "input": "q2", "status": "archived" });
+    let archive = parse_item_update(&archive).unwrap().1;
+    store.update_item("d", "b", 1, archive).await.unwrap();
+    assert_eq!(store.publish("d", None, None).await.unwrap(), (2, true));
+    let renamed = serde_json::json!({
+        "if_revision": 1, "name": "golden", "description": "v2", "status": "active"
+    });
+    let renamed = parse_dataset_update(&renamed).unwrap().1;
+    store.update_dataset("d", 1, renamed).await.unwrap();
+    let other = parse_dataset_create(&serde_json::json!({ "name": "other" }))
+        .unwrap()
+        .1;
+    store.create_dataset(Some("e".into()), other).await.unwrap();
+    store
+        .add_items("e", vec![item("a", "elsewhere")])
+        .await
+        .unwrap();
+    store.publish("e", None, None).await.unwrap();
+
+    let engine = w.engine().await;
+    let read = |sql: &'static str| {
+        let engine = &engine;
+        async move { gated(engine, sql).await.unwrap() }
+    };
+    assert_eq!(
+        read(
+            "SELECT dataset_id || ' r' || revision || ' ' || description || ' ' || \
+             (updated_at > created_at) FROM datasets WHERE name = 'golden'"
+        )
+        .await,
+        ["d r2 v2 true"]
+    );
+    assert_eq!(
+        read(
+            "SELECT item_id || ' r' || revision || ' ' || status || ' ' || input \
+             FROM dataset_items WHERE dataset_id = 'd' ORDER BY item_id"
+        )
+        .await,
+        ["a r3 active \"q1 v3\"", "b r2 archived \"q2\""]
+    );
+    assert_eq!(
+        read(
+            "SELECT item_id || ' r' || revision || ' ' || status FROM dataset_item_revisions \
+             WHERE dataset_id = 'd' ORDER BY item_id, revision"
+        )
+        .await,
+        [
+            "a r1 active",
+            "a r2 active",
+            "a r3 active",
+            "b r1 active",
+            "b r2 archived",
+            "c r1 active",
+            "c r2 deleted"
+        ]
+    );
+    assert_eq!(
+        read(
+            "SELECT count(*) FROM dataset_items i JOIN dataset_item_revisions r \
+             ON r.dataset_id = i.dataset_id AND r.item_id = i.item_id AND r.revision = 1 \
+             AND r.written_at = i.created_at"
+        )
+        .await,
+        ["3"]
+    );
+    assert_eq!(
+        read(
+            "SELECT dataset_id || ' ' || version || ' ' || item_count || ' ' || \
+             coalesce(description, '-') FROM dataset_versions ORDER BY dataset_id, version"
+        )
+        .await,
+        ["d 1 2 first", "d 2 1 -", "e 1 1 -"]
+    );
+    assert_eq!(
+        read(
+            "SELECT version || ' ' || item_id || ' r' || item_revision || ' ' || input \
+             FROM dataset_version_items WHERE dataset_id = 'd' ORDER BY version, item_id"
+        )
+        .await,
+        ["1 a r2 \"q1 v2\"", "1 b r1 \"q2\"", "2 a r3 \"q1 v3\""]
+    );
+    for sql in [
+        "SELECT * FROM dataset_items_rows",
+        "SELECT * FROM dataset_versions_rows",
+        "WITH datasets_rows AS (SELECT 1 AS x) SELECT * FROM datasets",
+        "WITH dataset_version_items AS (SELECT 1 AS x) SELECT * FROM dataset_version_items",
+    ] {
+        assert!(
+            matches!(gated(&engine, sql).await, Err(ReadError::Rejected(_))),
+            "{sql}"
+        );
+    }
+}
+
+/// Design §5.2: a reader whose `dataset_items` refresh lags its `dataset_versions` one would
+/// join a new version to revisions it cannot see, and read it short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_reads_whole_or_not_at_all_when_the_items_refresh_lags() {
+    let w = Warehouse::new("refresh-order", true).await;
+    let store = w.datasets().await;
+    let golden = parse_dataset_create(&serde_json::json!({ "name": "golden" }))
+        .unwrap()
+        .1;
+    store
+        .create_dataset(Some("d".into()), golden)
+        .await
+        .unwrap();
+    let engine = w.engine().await;
+    let writer = Arc::clone(&store);
+    let publish = async move {
+        let items = vec![item("a", "q1"), item("b", "q2")];
+        writer.add_items("d", items).await.unwrap();
+        assert_eq!(writer.publish("d", None, None).await.unwrap(), (1, true));
+    };
+    engine
+        .reload_evals_holding((evals::DATASET_ITEMS, Box::pin(publish)))
+        .await;
+    // One query reads one set; two could straddle a background refresh.
+    const READ: &str = "SELECT (SELECT count(*) FROM dataset_versions WHERE dataset_id = 'd') \
+         || ' ' || (SELECT count(*) FROM dataset_version_items WHERE dataset_id = 'd')";
+    let read = gated(&engine, READ).await.unwrap();
+    assert!(
+        read == ["0 0"] || read == ["1 2"],
+        "version 1 read short: {read:?}"
+    );
+    let scoped = crate::query_service::sql_policy::validate_and_scope(READ).unwrap();
+    eventually(&engine, &scoped, &["1 2"]).await;
 }

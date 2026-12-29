@@ -193,7 +193,7 @@ Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts w
 
 ### Datasets
 
-A dataset is a curated set of items, each an `input` with an optional `expected_output`, published as immutable versions. Three tables hold it, and none is ever rewritten: `datasets` keeps one row per dataset revision, `dataset_items` one row per item revision, and `dataset_versions` one header row plus one member row per item for each published version, all written in one commit. A version names the exact item revisions it contains, so editing or deleting an item later never changes a published version.
+A dataset is a curated set of items, each an `input` with an optional `expected_output`, published as immutable versions. Three tables hold it, and none is ever rewritten: `datasets` keeps one row per dataset revision, `dataset_items` one row per item revision, and `dataset_versions` one header row plus one member row per item for each published version, all written in one commit. A version names the exact item revisions it contains, so editing or deleting an item later never changes a published version. Query them through the dataset relations in [Query Schema](#query-schema).
 
 The writer serves these routes, and answers `501` in Parquet mode:
 
@@ -248,11 +248,18 @@ A stale `if_revision` gets `409` with `current_revision`, unless the request rep
 
 ## Query Schema
 
-Three relations are queryable:
+These relations are queryable:
 
 - `traces`: every stored row. A span written more than once (an exporter retry, or the same export sent again) appears once per write.
 - `traces_latest`: one row per span, the one with the newest `written_at`. The dashboard reads this relation. Spans are grouped by `trace_id`, `span_id` and `start_time`, so time filters still prune partitions; writes of one span with different start times count as different spans.
-- `scores`: one row per current score, resolved as [Scores](#scores) describes; deleted scores are left out. It has the stored content columns plus `revision` (the `if_revision` for the next update), `created_at` (the `written_at` of the winning `CREATE`) and `updated_at` (the `written_at` of the row that holds the current value). Both are writer clock readings, so with writers on skewed clocks `updated_at` can be earlier than `created_at`. Join it to spans on `trace_id`, and on `subject_id` = `span_id` for `SPAN` scores. Without the Iceberg table format, a query that reads `scores` fails.
+- `scores`: one row per current score, resolved as [Scores](#scores) describes; deleted scores are left out. It has the stored content columns plus `revision` (the `if_revision` for the next update), `created_at` (the `written_at` of the winning `CREATE`) and `updated_at` (the `written_at` of the row that holds the current value). Both are writer clock readings, so with writers on skewed clocks `updated_at` can be earlier than `created_at`. Join it to spans on `trace_id`, and on `subject_id` = `span_id` for `SPAN` scores.
+- `datasets`: one row per dataset, its latest revision, with `created_at` (revision 1's `written_at`) and `updated_at`. Archived datasets are included, with their `status`.
+- `dataset_items`: one row per item, its latest revision, leaving out deleted items. It has `created_at` and `updated_at` like `datasets`.
+- `dataset_item_revisions`: every stored item revision, including deletes.
+- `dataset_versions`: one row per published version: `dataset_id`, `version`, `description`, `source`, `item_count` and `created_at`.
+- `dataset_version_items`: one row per item in a version, with the content of the exact revision it pins: `dataset_id`, `version`, `item_id`, `item_revision`, `item_revision_id`, `input`, `expected_output`, `metadata` and the `source_*` columns. The query service loads `dataset_versions` before `dataset_items` at each refresh, so a version it can see always reads back whole.
+
+Without the Iceberg table format, a query that reads an eval relation fails.
 
 The query service exposes the 43 stored V1 columns plus these four nullable `double` (`Float64` / SQL `DOUBLE`) columns. They are computed on read, not stored in Parquet or Iceberg.
 
@@ -267,7 +274,7 @@ Missing, empty, non-object or malformed JSON gives null totals.
 
 Map columns are read with subscripts, for example `attributes['http.response.status_code']`, which return the value or null. `map_keys`, `map_values` and `cardinality` are also available; `element_at` and `map_extract` return the value wrapped in a one-element list. `events` and the `*_details` columns are JSON text, read with `json_extract`, `json_extract_string` and `json_array_length`.
 
-Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces`, `traces_latest` and `scores`. A plan does not say which table a scan reads, so in a query that reads `scores` every scan is shown as `SCAN`. A query may call only these functions; any other is rejected with `function not allowed`:
+Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over the relations above. A plan does not say which table a scan reads, so in a query that reads an eval relation every scan is shown as `SCAN`. A query may call only these functions; any other is rejected with `function not allowed`:
 
 | Kind | Functions |
 |---|---|
