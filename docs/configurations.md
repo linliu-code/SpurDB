@@ -27,6 +27,7 @@ Defaults that scale with cores or memory use the effective values, which respect
 ```text
 spurdb start-server --storage-path <path> [--services writer|query_service|writer,query_service]
 spurdb load-sample-traces [--num-traces N] [--url URL] [--seed SEED]
+spurdb dataset add-span <dataset_id> <trace_id>:<span_id> [--item-id ID] [--url URL] [--query-url URL]
 spurdb help
 ```
 
@@ -37,6 +38,9 @@ spurdb help
 | `load-sample-traces` | `--num-traces` | `100` | Synthetic agent traces to send, 1 to 10000. The default 100 traces hold 994 spans |
 | `load-sample-traces` | `--url` | `http://127.0.0.1:4318` | Writer to send them to, as OTLP/JSON |
 | `load-sample-traces` | `--seed` | `1` | Another seed produces a distinct set of traces |
+| `dataset add-span` | `--item-id` | derived from the input | The item's id. See [Datasets](storage-and-data-models.md#datasets) |
+| `dataset add-span` | `--url` | `http://127.0.0.1:4318` | Writer that stores the item |
+| `dataset add-span` | `--query-url` | `http://127.0.0.1:8815` | Query service the span is read from, over Flight SQL |
 
 `spurdb`, `spurdb help` and `spurdb --help` print the commands. See the [Quickstart](../README.md#load-sample-traces) for the sample traces.
 

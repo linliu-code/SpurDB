@@ -1,8 +1,9 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `spurdb` command line: `start-server`, `load-sample-traces` and help.
+//! The `spurdb` command line: `start-server`, `load-sample-traces`, `dataset` and help.
 
+mod dataset;
 mod query_service;
 mod writer;
 
@@ -24,6 +25,7 @@ enum Command {
         url: String,
         seed: String,
     },
+    AddSpan(dataset::AddSpan),
     Help,
 }
 
@@ -40,6 +42,10 @@ Commands:
   load-sample-traces [--num-traces 100] [--url http://127.0.0.1:4318] [--seed 1]
       Sends synthetic agent traces (100 by default, about 1,000 spans; at most 10000) as standard OTLP
       to a running server.
+  dataset add-span DATASET_ID TRACE_ID:SPAN_ID [--item-id ID] [--url http://127.0.0.1:4318]
+                   [--query-url http://127.0.0.1:8815]
+      Adds a stored span to a dataset as an item: its input, its output as the expected output,
+      and the span it came from. Reads the span from the query service, then writes to the writer.
   help
       Prints this help.";
 
@@ -53,6 +59,11 @@ fn command(args: &[String]) -> Result<Command> {
         [arg] if is_help(arg) => Ok(Command::Help),
         [cmd, rest @ ..] if cmd == "start-server" => start_server(rest),
         [cmd, rest @ ..] if cmd == "load-sample-traces" => load_sample_traces(rest),
+        [cmd, sub, rest @ ..] if cmd == "dataset" && sub == "add-span" => match rest {
+            [arg] if is_help(arg) => Ok(Command::Help),
+            _ => Ok(Command::AddSpan(dataset::parse(rest)?)),
+        },
+        [cmd, ..] if cmd == "dataset" => Err("dataset expects add-span; use spurdb --help".into()),
         [cmd, ..] => Err(format!("unknown command {cmd}; use spurdb --help").into()),
     }
 }
@@ -200,6 +211,20 @@ fn real_main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::AddSpan(add) = &command {
+        let added = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(dataset::add_span(add));
+        match added {
+            Ok(message) => println!("{message}"),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     crate::common::config::ensure_aws_region();
     let workers = if matches!(command, Command::StartServer { write: true, .. }) {
         crate::common::compute_resources::check_env()?;
@@ -222,7 +247,9 @@ fn real_main() -> Result<()> {
                 write,
                 read,
             } => run(&storage_path, write, read).await,
-            Command::LoadSampleTraces { .. } | Command::Help => unreachable!(),
+            Command::LoadSampleTraces { .. } | Command::AddSpan(_) | Command::Help => {
+                unreachable!()
+            }
         }
     })
 }
@@ -460,6 +487,18 @@ mod tests {
     }
 
     #[test]
+    fn dataset_add_span_takes_a_dataset_and_a_span() {
+        let span = "4bf92f3577b34da6a3ce929d0e0e4736:a1b2c3d4e5f60718";
+        let Command::AddSpan(add) = parse(&["dataset", "add-span", "d", span]).unwrap() else {
+            panic!("not add-span");
+        };
+        assert_eq!(
+            (add.dataset_id.as_str(), add.span_id.as_str()),
+            ("d", "a1b2c3d4e5f60718")
+        );
+    }
+
+    #[test]
     fn no_command_prints_help_and_old_spellings_are_rejected() {
         for args in [
             &[][..],
@@ -468,6 +507,7 @@ mod tests {
             &["-h"],
             &["start-server", "--help"],
             &["load-sample-traces", "-h"],
+            &["dataset", "add-span", "--help"],
         ] {
             assert_eq!(parse(args).unwrap(), Command::Help, "{args:?}");
         }
@@ -478,6 +518,9 @@ mod tests {
             &["serve"],
             &["help", "start-server"],
             &["expire-snapshots"],
+            &["dataset"],
+            &["dataset", "add-item"],
+            &["dataset", "add-span", "d"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

@@ -206,6 +206,8 @@ The writer serves these routes, and answers `501` in Parquet mode:
 | `DELETE /api/v1/datasets/{dataset_id}/items/{item_id}?if_revision=N` | Writes a `deleted` revision that keeps the item's content. A deleted item cannot be edited or added again |
 | `POST /api/v1/datasets/{dataset_id}/versions` | Publishes the current revision of every `active` item as the next version. If those equal the latest version's members, it returns that version with `"created": false` |
 
+`spurdb dataset add-span <dataset_id> <trace_id>:<span_id>` adds a stored span as an item: it reads the span from `traces_latest` and posts its `input`, its `output` as `expected_output`, and `source_trace_id`, `source_span_id` and `source_written_at` (the span row's `written_at`). The span columns are text and cannot tell a string from a JSON value, so a JSON object or array is stored as that JSON and any other text, `4` or `null` included, as a JSON string. Two spans with the same input derive the same `item_id`; pass `--item-id` to add the second as another item. If the writer answers `503`, the command retries once. A span that does not exist, or has no input, adds nothing and the command exits non-zero. The content is copied, so a published version still reads back after the span leaves `traces`.
+
 A stale `if_revision` gets `409` with `current_revision`, unless the request repeats the edit that made the current revision, which succeeds without writing. Writes to an archived dataset get `409`. That check is not part of the item or version commit, so one write already past it when the archive commits can still land. An omitted `expected_output` or `metadata` is stored as null, while JSON `null` is stored as the text `null`.
 
 `datasets`:
