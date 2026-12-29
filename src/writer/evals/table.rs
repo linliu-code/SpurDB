@@ -27,15 +27,26 @@ pub(crate) async fn open_all(cfg: &IcebergConfig) -> Option<Arc<EvalStore>> {
 async fn try_open_all(cfg: &IcebergConfig) -> Result<EvalStore, SinkError> {
     let catalog = crate::common::catalog::catalog_from_config(cfg).await?;
     crate::common::catalog::ensure_namespace(catalog.as_ref(), &cfg.namespace).await?;
-    let scores = open_eval_table(
-        catalog.as_ref(),
-        &cfg.namespace,
-        evals::SCORES,
-        evals::scores_columns(),
-        cfg.eval_table_location(evals::SCORES),
+    // Each table opens on its own, so a problem with one leaves the others writable.
+    let mut available = Vec::new();
+    let mut errors = Vec::new();
+    for (name, columns) in evals::EVAL_TABLES {
+        let location = cfg.eval_table_location(name);
+        match open_eval_table(catalog.as_ref(), &cfg.namespace, name, columns(), location).await {
+            Ok(_) => available.push(*name),
+            Err(error) => {
+                tracing::warn!(%error, "eval table {name} unavailable; its routes return 503");
+                errors.push(error.to_string());
+            }
+        }
+    }
+    if available.is_empty() {
+        return Err(SinkError::Storage(errors.join("; ")));
+    }
+    Ok(
+        EvalStore::new(catalog, NamespaceIdent::new(cfg.namespace.clone()))
+            .with_available(available),
     )
-    .await?;
-    Ok(EvalStore::new(catalog, scores.identifier().clone()))
 }
 
 pub(crate) async fn open_eval_table(
@@ -219,30 +230,49 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_table_that_cannot_be_used_does_not_fail_the_start() {
+    async fn a_table_that_cannot_be_used_does_not_fail_the_start_or_the_others() {
         let dir = scratch("evals-start");
         let cfg = sql_config(&dir, "db");
         assert!(open_all(&cfg).await.is_some());
-        let other = sql_config(&dir, "other");
-        let catalog = crate::common::catalog::catalog_from_config(&other)
-            .await
-            .unwrap();
-        crate::common::catalog::ensure_namespace(catalog.as_ref(), "other")
-            .await
-            .unwrap();
-        let all = evals::scores_columns();
-        let location = other.eval_table_location(evals::SCORES);
-        open_eval_table(
-            catalog.as_ref(),
-            "other",
-            evals::SCORES,
-            &all[1..],
-            location,
+        let drift = |ns: &'static str, tables: &'static [&'static str]| {
+            let cfg = sql_config(&dir, ns);
+            async move {
+                let catalog = crate::common::catalog::catalog_from_config(&cfg)
+                    .await
+                    .unwrap();
+                crate::common::catalog::ensure_namespace(catalog.as_ref(), ns)
+                    .await
+                    .unwrap();
+                for (name, columns) in evals::EVAL_TABLES {
+                    if tables.contains(name) {
+                        let location = cfg.eval_table_location(name);
+                        open_eval_table(catalog.as_ref(), ns, name, &columns()[1..], location)
+                            .await
+                            .unwrap();
+                    }
+                }
+                open_all(&cfg).await
+            }
+        };
+        let scores_only = drift("broken_scores", &[evals::SCORES]).await.unwrap();
+        let content = serde_json::json!({
+            "name": "n", "value_type": "BOOLEAN", "boolean_value": true,
+            "subject_type": "TRACE", "subject_id": "t", "source": "HUMAN",
+        });
+        let score = crate::writer::evals::scores::parse_create(&content).unwrap();
+        assert!(matches!(
+            scores_only.create(vec![score]).await,
+            Err(crate::writer::evals::scores::EvalError::Busy(_))
+        ));
+        let dataset = crate::writer::evals::datasets::parse_dataset_create(
+            &serde_json::json!({"name": "qa"}),
         )
-        .await
         .unwrap();
-        assert!(open_all(&other).await.is_none());
-        std::fs::remove_dir_all(dir).ok();
+        scores_only.create_dataset(None, dataset.1).await.unwrap();
+        let all: Vec<&str> = evals::EVAL_TABLES.iter().map(|(t, _)| *t).collect();
+        let all: &'static [&'static str] = Box::leak(all.into_boxed_slice());
+        assert!(drift("broken_all", all).await.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

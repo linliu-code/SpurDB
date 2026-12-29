@@ -477,7 +477,7 @@ fn storage_url(raw: &str) -> Result<(String, Option<String>), ConfigError> {
 /// The eval tables share the namespace, so their names are reserved.
 fn trace_table_name() -> Result<String, ConfigError> {
     let table = name(TRACE_TABLE_NAME_VAR, DEFAULT_TRACE_TABLE_NAME)?;
-    if table == crate::common::evals::SCORES {
+    if crate::common::evals::is_eval_table(&table) {
         return Err(ConfigError::OutOfRange {
             var: TRACE_TABLE_NAME_VAR,
             message: format!("`{table}` is reserved for an eval table"),
@@ -1668,16 +1668,18 @@ mod tests {
 
     #[test]
     fn an_eval_table_name_is_not_a_trace_table_name() {
-        with_env(
-            &[
-                ("TEST_STORAGE_PATH", "gs://b/p"),
-                ("SPURDB_TRACE_TABLE_NAME", "scores"),
-            ],
-            || {
-                let err = Config::from_env(&storage()).unwrap_err().to_string();
-                assert!(err.contains("reserved"), "{err}");
-            },
-        );
+        for (name, _) in crate::common::evals::EVAL_TABLES {
+            with_env(
+                &[
+                    ("TEST_STORAGE_PATH", "gs://b/p"),
+                    ("SPURDB_TRACE_TABLE_NAME", name),
+                ],
+                || {
+                    let err = Config::from_env(&storage()).unwrap_err().to_string();
+                    assert!(err.contains("reserved"), "{name}: {err}");
+                },
+            );
+        }
     }
 
     #[test]

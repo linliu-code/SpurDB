@@ -1,12 +1,13 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `/api/v1/scores` on the writer. Ack = the Iceberg commit succeeded.
+//! `/api/v1/scores` and `/api/v1/datasets` on the writer. Ack = the Iceberg commit succeeded.
 
 use crate::writer::endpoint::{read_capped, WriteError};
-use crate::writer::evals::scores::{self, EvalStore, ScoreError};
+use crate::writer::evals::datasets;
+use crate::writer::evals::scores::{self, EvalError, EvalStore};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{patch, post};
@@ -27,25 +28,33 @@ pub(crate) fn router(state: EvalState) -> Router {
     Router::new()
         .route("/api/v1/scores", post(create))
         .route("/api/v1/scores/{score_id}", patch(update).delete(delete))
+        .route("/api/v1/datasets", post(create_dataset))
+        .route("/api/v1/datasets/{dataset_id}", patch(update_dataset))
+        .route("/api/v1/datasets/{dataset_id}/items", post(add_items))
+        .route(
+            "/api/v1/datasets/{dataset_id}/items/{item_id}",
+            patch(update_item).delete(delete_item),
+        )
+        .route("/api/v1/datasets/{dataset_id}/versions", post(publish))
         .with_state(state)
 }
 
-impl IntoResponse for ScoreError {
+impl IntoResponse for EvalError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
-            ScoreError::Invalid(m) => (StatusCode::BAD_REQUEST, json!({ "error": m })),
-            ScoreError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": m })),
-            ScoreError::Unsupported(m) => (StatusCode::NOT_IMPLEMENTED, json!({ "error": m })),
-            ScoreError::NotFound(m) => (StatusCode::NOT_FOUND, json!({ "error": m })),
-            ScoreError::Conflict {
+            EvalError::Invalid(m) => (StatusCode::BAD_REQUEST, json!({ "error": m })),
+            EvalError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": m })),
+            EvalError::Unsupported(m) => (StatusCode::NOT_IMPLEMENTED, json!({ "error": m })),
+            EvalError::NotFound(m) => (StatusCode::NOT_FOUND, json!({ "error": m })),
+            EvalError::Conflict {
                 message,
                 current_revision,
             } => (
                 StatusCode::CONFLICT,
                 json!({ "error": message, "current_revision": current_revision }),
             ),
-            ScoreError::Busy(m) => {
-                tracing::warn!(error = %m, "score write not committed");
+            EvalError::Busy(m) => {
+                tracing::warn!(error = %m, "eval write not committed");
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     [(header::RETRY_AFTER, "1")],
@@ -53,8 +62,8 @@ impl IntoResponse for ScoreError {
                 )
                     .into_response();
             }
-            ScoreError::Internal(m) => {
-                tracing::error!(error = %m, "score write failed");
+            EvalError::Internal(m) => {
+                tracing::error!(error = %m, "eval write failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": m }))
             }
         };
@@ -62,37 +71,48 @@ impl IntoResponse for ScoreError {
     }
 }
 
-fn store(state: &EvalState) -> Result<Arc<EvalStore>, ScoreError> {
+fn store(state: &EvalState) -> Result<Arc<EvalStore>, EvalError> {
     if !state.iceberg {
-        return Err(ScoreError::Unsupported(
-            "scores need an Iceberg table; set SPURDB_TABLE_FORMAT=iceberg".into(),
+        return Err(EvalError::Unsupported(
+            "eval tables need an Iceberg table; set SPURDB_TABLE_FORMAT=iceberg".into(),
         ));
     }
     state.store.clone().ok_or_else(|| {
-        ScoreError::Busy("eval tables are unavailable; see the writer's start-up log".into())
+        EvalError::Busy("eval tables are unavailable; see the writer's start-up log".into())
     })
 }
 
-async fn json_body(body: Body) -> Result<Value, ScoreError> {
+async fn json_body(body: Body) -> Result<Value, EvalError> {
+    json_body_or_empty(body)
+        .await?
+        .ok_or_else(|| EvalError::Invalid("body is not JSON: it is empty".into()))
+}
+
+/// The body as JSON; `None` when it is empty.
+async fn json_body_or_empty(body: Body) -> Result<Option<Value>, EvalError> {
     let bytes = read_capped(body, MAX_BODY_BYTES)
         .await
         .map_err(|e| match e {
             WriteError::PayloadTooLarge { limit } => {
-                ScoreError::TooLarge(format!("body exceeds {limit} bytes"))
+                EvalError::TooLarge(format!("body exceeds {limit} bytes"))
             }
-            other => ScoreError::Invalid(format!("{other:?}")),
+            other => EvalError::Invalid(format!("{other:?}")),
         })?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
     serde_json::from_slice(&bytes)
-        .map_err(|e| ScoreError::Invalid(format!("body is not JSON: {e}")))
+        .map(Some)
+        .map_err(|e| EvalError::Invalid(format!("body is not JSON: {e}")))
 }
 
 /// Runs the write in an owned task, so a dropped connection cannot abandon a commit halfway.
 async fn owned<T: Send + 'static>(
-    work: impl std::future::Future<Output = Result<T, ScoreError>> + Send + 'static,
-) -> Result<T, ScoreError> {
+    work: impl std::future::Future<Output = Result<T, EvalError>> + Send + 'static,
+) -> Result<T, EvalError> {
     tokio::spawn(work)
         .await
-        .map_err(|e| ScoreError::Internal(format!("score task: {e}")))?
+        .map_err(|e| EvalError::Internal(format!("eval write task: {e}")))?
 }
 
 async fn create(State(state): State<EvalState>, body: Body) -> Response {
@@ -107,7 +127,7 @@ async fn create(State(state): State<EvalState>, body: Body) -> Response {
     let items = match body.get("scores").and_then(Value::as_array) {
         Some(items) if !items.is_empty() && items.len() <= scores::MAX_BATCH => items,
         _ => {
-            return ScoreError::Invalid(format!(
+            return EvalError::Invalid(format!(
                 "body must be {{\"scores\": [...]}} with 1-{} items",
                 scores::MAX_BATCH
             ))
@@ -119,7 +139,7 @@ async fn create(State(state): State<EvalState>, body: Body) -> Response {
         .enumerate()
         .map(|(i, item)| {
             scores::parse_create(item).map_err(|e| match e {
-                ScoreError::Invalid(m) => ScoreError::Invalid(format!("scores[{i}]: {m}")),
+                EvalError::Invalid(m) => EvalError::Invalid(format!("scores[{i}]: {m}")),
                 other => other,
             })
         })
@@ -181,6 +201,129 @@ async fn delete(State(state): State<EvalState>, Path(score_id): Path<String>) ->
         Ok(()) => Json(json!({ "score_id": response_id, "deleted": true })).into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+/// Unwraps a step's result, or returns its error as the response.
+macro_rules! step {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return EvalError::into_response(e),
+        }
+    };
+}
+
+fn item_json((item_id, revision, revision_id): (String, i64, String)) -> Value {
+    json!({ "item_id": item_id, "revision": revision, "revision_id": revision_id })
+}
+
+async fn create_dataset(State(state): State<EvalState>, body: Body) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let (id, content) = step!(datasets::parse_dataset_create(&body));
+    let (id, revision) = step!(owned(async move { store.create_dataset(id, content).await }).await);
+    Json(json!({ "dataset_id": id, "revision": revision })).into_response()
+}
+
+async fn update_dataset(
+    State(state): State<EvalState>,
+    Path(dataset_id): Path<String>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let id = step!(datasets::id("dataset_id", &dataset_id));
+    let (if_revision, content) = step!(datasets::parse_dataset_update(&body));
+    let response_id = id.clone();
+    let revision =
+        step!(owned(async move { store.update_dataset(&id, if_revision, content).await }).await);
+    Json(json!({ "dataset_id": response_id, "revision": revision })).into_response()
+}
+
+async fn add_items(
+    State(state): State<EvalState>,
+    Path(dataset_id): Path<String>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let id = step!(datasets::id("dataset_id", &dataset_id));
+    let items = match body.get("items").and_then(Value::as_array) {
+        Some(items) if !items.is_empty() && items.len() <= datasets::MAX_ITEMS => items,
+        _ => {
+            return EvalError::Invalid(format!(
+                "body must be {{\"items\": [...]}} with 1-{} items",
+                datasets::MAX_ITEMS
+            ))
+            .into_response()
+        }
+    };
+    let parsed = step!(items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            datasets::parse_item_create(item).map_err(|e| match e {
+                EvalError::Invalid(m) => EvalError::Invalid(format!("items[{i}]: {m}")),
+                other => other,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>());
+    let added = step!(owned(async move { store.add_items(&id, parsed).await }).await);
+    Json(json!({ "items": added.into_iter().map(item_json).collect::<Vec<_>>() })).into_response()
+}
+
+async fn update_item(
+    State(state): State<EvalState>,
+    Path((dataset_id, item_id)): Path<(String, String)>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let id = step!(datasets::id("dataset_id", &dataset_id));
+    let item = step!(datasets::id("item_id", &item_id));
+    let (if_revision, content) = step!(datasets::parse_item_update(&body));
+    let revised = step!(
+        owned(async move { store.update_item(&id, &item, if_revision, content).await }).await
+    );
+    Json(item_json(revised)).into_response()
+}
+
+async fn delete_item(
+    State(state): State<EvalState>,
+    Path((dataset_id, item_id)): Path<(String, String)>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let store = step!(store(&state));
+    let id = step!(datasets::id("dataset_id", &dataset_id));
+    let item = step!(datasets::id("item_id", &item_id));
+    let if_revision = match q.get("if_revision").and_then(|r| r.parse::<i64>().ok()) {
+        Some(r) if (1..i64::MAX).contains(&r) => r,
+        _ => {
+            return EvalError::Invalid("`?if_revision=` is required: a revision >= 1".into())
+                .into_response()
+        }
+    };
+    let deleted =
+        step!(owned(async move { store.delete_item(&id, &item, if_revision).await }).await);
+    let mut body = item_json(deleted);
+    body["deleted"] = json!(true);
+    Json(body).into_response()
+}
+
+async fn publish(
+    State(state): State<EvalState>,
+    Path(dataset_id): Path<String>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body_or_empty(body).await);
+    let id = step!(datasets::id("dataset_id", &dataset_id));
+    let (description, source) = step!(datasets::parse_publish(&body.unwrap_or_else(|| json!({}))));
+    let response_id = id.clone();
+    let (version, created) =
+        step!(owned(async move { store.publish(&id, description, source).await }).await);
+    Json(json!({ "dataset_id": response_id, "version": version, "created": created }))
+        .into_response()
 }
 
 #[cfg(test)]
@@ -398,6 +541,14 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("SPURDB_TABLE_FORMAT=iceberg"));
+        let (s, _, _) = call(
+            &parquet,
+            "POST",
+            "/api/v1/datasets/d/versions",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(s, 501);
 
         let unopened = router(EvalState {
             store: None,
@@ -406,5 +557,100 @@ mod tests {
         let (s, _, r) = call(&unopened, "POST", "/api/v1/scores", body(json!({}))).await;
         assert_eq!(s, 503);
         assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let (s, _, _) = call(&unopened, "POST", "/api/v1/datasets", body(json!({}))).await;
+        assert_eq!(s, 503);
+    }
+
+    #[tokio::test]
+    async fn the_dataset_lifecycle_maps_to_its_status_codes() {
+        let a = app("routes-datasets").await;
+        let r = &a.router;
+        let (s, b, _) = call(
+            r,
+            "POST",
+            "/api/v1/datasets",
+            body(json!({"dataset_id": "d", "name": "qa"})),
+        )
+        .await;
+        assert_eq!((s, b), (200, json!({"dataset_id": "d", "revision": 1})));
+        let (s, b, _) = call(r, "POST", "/api/v1/datasets", body(json!({"name": "qa"}))).await;
+        assert_eq!(
+            (s, b["dataset_id"].clone()),
+            (200, json!("d")),
+            "same content: a retry"
+        );
+        let other = json!({"name": "qa", "description": "x"});
+        let (s, _, _) = call(r, "POST", "/api/v1/datasets", body(other)).await;
+        assert_eq!(s, 409, "name taken");
+        let items = json!({"items": [{"item_id": "i", "input": {"q": 1}}]});
+        let (s, b, _) = call(r, "POST", "/api/v1/datasets/d/items", body(items.clone())).await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(b["items"][0]["revision"], 1);
+        let (s, _, _) = call(r, "POST", "/api/v1/datasets/d/items", body(items)).await;
+        assert_eq!(s, 200, "retry");
+        let (s, _, _) = call(
+            r,
+            "POST",
+            "/api/v1/datasets/none/items",
+            body(json!({"items": [{"input": 1}]})),
+        )
+        .await;
+        assert_eq!(s, 404);
+        let (s, b, _) = call(r, "POST", "/api/v1/datasets/d/versions", Body::empty()).await;
+        assert_eq!(
+            (s, b),
+            (
+                200,
+                json!({"dataset_id": "d", "version": 1, "created": true})
+            )
+        );
+        let edit = json!({"if_revision": 1, "input": {"q": 2}, "status": "active"});
+        let (s, b, _) = call(r, "PATCH", "/api/v1/datasets/d/items/i", body(edit.clone())).await;
+        assert_eq!((s, b["revision"].clone()), (200, json!(2)));
+        let (s, b, _) = call(
+            r,
+            "PATCH",
+            "/api/v1/datasets/d/items/i",
+            body(json!({"if_revision": 1, "input": 3, "status": "active"})),
+        )
+        .await;
+        assert_eq!((s, b["current_revision"].clone()), (409, json!(2)));
+        let (s, _, _) = call(r, "DELETE", "/api/v1/datasets/d/items/i", Body::empty()).await;
+        assert_eq!(s, 400, "a delete needs if_revision");
+        let (s, b, _) = call(
+            r,
+            "DELETE",
+            "/api/v1/datasets/d/items/i?if_revision=abc",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(s, 400);
+        assert!(b["error"].is_string(), "{b}");
+        let (s, b, _) = call(
+            r,
+            "DELETE",
+            "/api/v1/datasets/d/items/i?if_revision=2",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!((s, b["deleted"].clone()), (200, json!(true)));
+        let (s, b, _) = call(
+            r,
+            "POST",
+            "/api/v1/datasets/d/versions",
+            body(json!({"description": "v2"})),
+        )
+        .await;
+        assert_eq!((s, b["version"].clone()), (200, json!(2)));
+        let (s, _, _) = call(
+            r,
+            "PATCH",
+            "/api/v1/datasets/d",
+            body(json!({"if_revision": 1, "name": "qa", "status": "archived"})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, _) = call(r, "POST", "/api/v1/datasets/d/versions", Body::empty()).await;
+        assert_eq!(s, 409, "archived");
     }
 }

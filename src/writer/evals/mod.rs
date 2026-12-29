@@ -4,6 +4,8 @@
 //! Eval tables (docs/storage-and-data-models.md#eval-tables).
 
 pub mod cas;
+pub mod datasets;
 pub mod routes;
+pub mod rows;
 pub mod scores;
 pub mod table;

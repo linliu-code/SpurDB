@@ -9,10 +9,22 @@ pub const EVAL_TABLE_VERSION_PROP: &str = "spurdb.eval-table-version";
 pub const EVAL_TABLE_VERSION: &str = "1";
 
 pub const SCORES: &str = "scores";
+pub const DATASETS: &str = "datasets";
+pub const DATASET_ITEMS: &str = "dataset_items";
+pub const DATASET_VERSIONS: &str = "dataset_versions";
 
 /// Every eval table, a referencing table before the one it references: the reader loads
 /// them in this order, so an eval row it sees never points at an eval row it cannot see.
-pub const EVAL_TABLES: &[(&str, Columns)] = &[(SCORES, scores_columns)];
+pub const EVAL_TABLES: &[(&str, Columns)] = &[
+    (DATASET_VERSIONS, dataset_versions_columns),
+    (DATASET_ITEMS, dataset_items_columns),
+    (DATASETS, datasets_columns),
+    (SCORES, scores_columns),
+];
+
+pub fn is_eval_table(name: &str) -> bool {
+    EVAL_TABLES.iter().any(|(t, _)| *t == name)
+}
 
 pub type Columns = fn() -> &'static [Column];
 
@@ -56,6 +68,57 @@ pub fn scores_columns() -> &'static [Column] {
         ("op", Str, true),
         ("revision", I64, true),
         ("content_hash", Str, true),
+        ("written_at", Timestamptz, true),
+    ]
+}
+
+/// One row per dataset revision.
+pub fn datasets_columns() -> &'static [Column] {
+    use ColumnType::*;
+    &[
+        ("dataset_id", Str, true),
+        ("name", Str, true),
+        ("description", Str, false),
+        ("metadata", Str, false),
+        ("input_schema", Str, false),
+        ("expected_output_schema", Str, false),
+        ("status", Str, true),
+        ("revision", I64, true),
+        ("written_at", Timestamptz, true),
+    ]
+}
+
+/// One row per item revision, never rewritten; a delete is a revision with status `deleted`.
+pub fn dataset_items_columns() -> &'static [Column] {
+    use ColumnType::*;
+    &[
+        ("dataset_id", Str, true),
+        ("item_id", Str, true),
+        ("revision", I64, true),
+        ("revision_id", Str, true),
+        ("input", Str, true),
+        ("expected_output", Str, false),
+        ("metadata", Str, false),
+        ("status", Str, true),
+        ("source_trace_id", Str, false),
+        ("source_span_id", Str, false),
+        ("source_written_at", Timestamptz, false),
+        ("written_at", Timestamptz, true),
+    ]
+}
+
+/// A version's header row and one member row per item, written in one commit.
+pub fn dataset_versions_columns() -> &'static [Column] {
+    use ColumnType::*;
+    &[
+        ("dataset_id", Str, true),
+        ("version", I64, true),
+        ("row_kind", Str, true),
+        ("item_id", Str, false),
+        ("item_revision", I64, false),
+        ("item_revision_id", Str, false),
+        ("description", Str, false),
+        ("source", Str, false),
         ("written_at", Timestamptz, true),
     ]
 }

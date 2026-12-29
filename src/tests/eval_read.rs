@@ -82,7 +82,10 @@ impl Warehouse {
         )
         .await
         .unwrap();
-        EvalStore::new(Arc::clone(&self.catalog), table.identifier().clone())
+        EvalStore::new(
+            Arc::clone(&self.catalog),
+            table.identifier().namespace().clone(),
+        )
     }
 }
 
@@ -406,7 +409,16 @@ async fn scores_join_traces_and_hide_their_stored_rows() {
     let w = Warehouse::new("relation", true).await;
     create(&w.scores().await, "a", 0.5).await;
     let engine = w.engine().await;
-    assert_eq!(engine.relations(), ["traces", "scores"]);
+    assert_eq!(
+        engine.relations(),
+        [
+            "traces",
+            "dataset_versions",
+            "dataset_items",
+            "datasets",
+            "scores"
+        ]
+    );
     let crate::query_service::sql_policy::Checked::Query(all) =
         crate::query_service::sql_policy::validate("SELECT * FROM scores").unwrap()
     else {

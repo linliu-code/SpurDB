@@ -160,7 +160,7 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 ## Eval Tables
 
-Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning and keeps writing traces. Plain Parquet mode has no eval tables.
+Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning, keeps writing traces, and answers `503` on that table's routes; the other eval tables stay writable. Plain Parquet mode has no eval tables.
 
 The query service reads the eval tables next to `traces`, loading them as one set at each refresh. With a storage path it allows `<database>/evals/`, so a table the writer creates later is read after the next refresh, without a restart. Without a storage path the catalog chooses locations, so only the eval tables that exist when the query service starts are readable; one created later fails the queries that read it until the query service restarts. A table whose version or columns differ from the build also fails the queries that read it, and trace queries are unaffected. Eval tables are queried through the resolved relations in [Query Schema](#query-schema), never as stored rows.
 
@@ -190,6 +190,61 @@ Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts w
 | `revision` | long | `1` on a `CREATE`; an `UPDATE` carries the revision it replaced plus one |
 | `content_hash` | string | Hash of the score's content, written by the server |
 | `written_at` | timestamptz | Server time of the write; informational |
+
+### Datasets
+
+A dataset is a curated set of items, each an `input` with an optional `expected_output`, published as immutable versions. Three tables hold it, and none is ever rewritten: `datasets` keeps one row per dataset revision, `dataset_items` one row per item revision, and `dataset_versions` one header row plus one member row per item for each published version, all written in one commit. A version names the exact item revisions it contains, so editing or deleting an item later never changes a published version.
+
+The writer serves these routes, and answers `501` in Parquet mode:
+
+| Route | Does |
+|---|---|
+| `POST /api/v1/datasets` | Creates a dataset. `name` is unique among datasets that are not archived. Retrying with the same content returns the same dataset |
+| `PATCH /api/v1/datasets/{dataset_id}` | Replaces the content and `status` (`active` or `archived`), with `if_revision` |
+| `POST /api/v1/datasets/{dataset_id}/items` | Adds up to 1000 items, all or none. Without `item_id`, the id is a hash of the dataset and the input, so identical inputs are one item. An item already added with the same content is a retry and is not written again |
+| `PATCH /api/v1/datasets/{dataset_id}/items/{item_id}` | Replaces the item's content and `status` (`active` or `archived`), with `if_revision` |
+| `DELETE /api/v1/datasets/{dataset_id}/items/{item_id}?if_revision=N` | Writes a `deleted` revision that keeps the item's content. A deleted item cannot be edited or added again |
+| `POST /api/v1/datasets/{dataset_id}/versions` | Publishes the current revision of every `active` item as the next version. If those equal the latest version's members, it returns that version with `"created": false` |
+
+A stale `if_revision` gets `409` with `current_revision`, unless the request repeats the edit that made the current revision, which succeeds without writing. Writes to an archived dataset get `409`. That check is not part of the item or version commit, so one write already past it when the archive commits can still land. An omitted `expected_output` or `metadata` is stored as null, while JSON `null` is stored as the text `null`.
+
+`datasets`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id` | string | Client-supplied or server-generated id |
+| `name` | string | Unique among datasets that are not archived |
+| `description` | string | Optional |
+| `metadata`, `input_schema`, `expected_output_schema` | string | Optional canonical JSON; the schemas are stored, not enforced |
+| `status` | string | `active` or `archived` |
+| `revision` | long | `1` at creation, plus one per edit |
+| `written_at` | timestamptz | Server time of the write |
+
+`dataset_items`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id`, `item_id` | string | The item's key |
+| `revision` | long | `1` when added, plus one per edit or delete |
+| `revision_id` | string | Hash of the key, revision and content; a version member names it |
+| `input` | string | Canonical JSON |
+| `expected_output`, `metadata` | string | Optional canonical JSON |
+| `status` | string | `active`, `archived` or `deleted` |
+| `source_trace_id`, `source_span_id` | string | Optional: the span the item was copied from; not checked against `traces` |
+| `source_written_at` | timestamptz | Optional: which stored version of that span was copied |
+| `written_at` | timestamptz | Server time of the write |
+
+`dataset_versions`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id` | string | |
+| `version` | long | `1`, `2`, `3` … per dataset |
+| `row_kind` | string | `header` or `member` |
+| `item_id`, `item_revision`, `item_revision_id` | string, long, string | Member rows: the exact item revision in the version |
+| `description` | string | Header row: optional notes |
+| `source` | string | Header row: optional canonical JSON, such as `{table, snapshot_id, query}`; stored, not verified |
+| `written_at` | timestamptz | Server time of the publish |
 
 ## Query Schema
 

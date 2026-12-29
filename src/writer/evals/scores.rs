@@ -18,7 +18,7 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultLocationGenerator, LocationGenerator,
 };
 use iceberg::writer::file_writer::{FileWriter, FileWriterBuilder, ParquetWriterBuilder};
-use iceberg::{Catalog, TableIdent};
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ pub(crate) const MAX_BATCH: usize = 1000;
 const MAX_ID_LEN: usize = 256;
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum ScoreError {
+pub(crate) enum EvalError {
     Invalid(String),
     NotFound(String),
     Conflict {
@@ -81,11 +81,11 @@ const FIELDS: &[&str] = &[
     "evaluator_version",
 ];
 
-fn invalid(message: impl Into<String>) -> ScoreError {
-    ScoreError::Invalid(message.into())
+pub(super) fn invalid(message: impl Into<String>) -> EvalError {
+    EvalError::Invalid(message.into())
 }
 
-fn check_keys(obj: &Map<String, Value>, extra: &str) -> Result<(), ScoreError> {
+fn check_keys(obj: &Map<String, Value>, extra: &str) -> Result<(), EvalError> {
     match obj
         .keys()
         .find(|k| k.as_str() != extra && !FIELDS.contains(&k.as_str()))
@@ -95,7 +95,7 @@ fn check_keys(obj: &Map<String, Value>, extra: &str) -> Result<(), ScoreError> {
     }
 }
 
-fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, ScoreError> {
+pub(super) fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, EvalError> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -103,14 +103,14 @@ fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, ScoreE
     }
 }
 
-fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, ScoreError> {
+pub(super) fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, EvalError> {
     match opt_str(obj, key)? {
         Some(s) if !s.is_empty() => Ok(s),
         _ => Err(invalid(format!("`{key}` is required"))),
     }
 }
 
-fn one_of(key: &str, value: String, allowed: &[&str]) -> Result<String, ScoreError> {
+pub(super) fn one_of(key: &str, value: String, allowed: &[&str]) -> Result<String, EvalError> {
     if allowed.contains(&value.as_str()) {
         Ok(value)
     } else {
@@ -121,7 +121,7 @@ fn one_of(key: &str, value: String, allowed: &[&str]) -> Result<String, ScoreErr
     }
 }
 
-pub(crate) fn score_id(id: &str) -> Result<String, ScoreError> {
+pub(crate) fn score_id(id: &str) -> Result<String, EvalError> {
     if id.is_empty() || id.len() > MAX_ID_LEN || id.chars().any(char::is_control) {
         return Err(invalid(format!(
             "`score_id` must be 1-{MAX_ID_LEN} bytes without control characters"
@@ -131,7 +131,7 @@ pub(crate) fn score_id(id: &str) -> Result<String, ScoreError> {
 }
 
 impl Content {
-    fn parse(obj: &Map<String, Value>) -> Result<Self, ScoreError> {
+    fn parse(obj: &Map<String, Value>) -> Result<Self, EvalError> {
         let value_type = one_of(
             "value_type",
             req_str(obj, "value_type")?,
@@ -220,7 +220,7 @@ impl Content {
 }
 
 /// A `POST /api/v1/scores` item: the content plus an optional client `score_id`.
-pub(crate) fn parse_create(value: &Value) -> Result<(Option<String>, Content), ScoreError> {
+pub(crate) fn parse_create(value: &Value) -> Result<(Option<String>, Content), EvalError> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("each score must be an object"))?;
@@ -233,7 +233,7 @@ pub(crate) fn parse_create(value: &Value) -> Result<(Option<String>, Content), S
 }
 
 /// A `PATCH` body: `if_revision` plus the full replacement content.
-pub(crate) fn parse_update(value: &Value) -> Result<(i64, Content), ScoreError> {
+pub(crate) fn parse_update(value: &Value) -> Result<(i64, Content), EvalError> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("the body must be an object"))?;
@@ -255,19 +255,28 @@ struct Row {
 }
 
 #[cfg(test)]
-type BeforeCommit = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+pub(super) type BeforeCommit = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
 pub(crate) struct EvalStore {
-    catalog: Arc<dyn Catalog>,
+    pub(super) catalog: Arc<dyn Catalog>,
     scores: TableIdent,
-    /// Serialises this process's commits, so it does not spend its retries conflicting with itself.
+    pub(super) datasets: TableIdent,
+    pub(super) items: TableIdent,
+    pub(super) versions: TableIdent,
+    /// One per table: serialises this process's commits to it, so it does not spend its
+    /// retries conflicting with itself.
     lock: tokio::sync::Mutex<()>,
-    clock: Clock,
+    pub(super) datasets_lock: tokio::sync::Mutex<()>,
+    pub(super) items_lock: tokio::sync::Mutex<()>,
+    pub(super) versions_lock: tokio::sync::Mutex<()>,
+    pub(super) clock: Clock,
+    /// The tables that opened at start; a write to another one gets `503`.
+    available: Vec<&'static str>,
     #[cfg(test)]
-    before_commit: std::sync::Mutex<Option<BeforeCommit>>,
+    pub(super) before_commit: std::sync::Mutex<Option<BeforeCommit>>,
 }
 
-fn system_clock() -> i64 {
+pub(super) fn system_clock() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
@@ -275,15 +284,42 @@ fn system_clock() -> i64 {
 }
 
 impl EvalStore {
-    pub(crate) fn new(catalog: Arc<dyn Catalog>, scores: TableIdent) -> Self {
+    pub(crate) fn new(catalog: Arc<dyn Catalog>, namespace: NamespaceIdent) -> Self {
+        let ident = |name: &str| TableIdent::new(namespace.clone(), name.to_string());
         Self {
             catalog,
-            scores,
+            scores: ident(evals::SCORES),
+            datasets: ident(evals::DATASETS),
+            items: ident(evals::DATASET_ITEMS),
+            versions: ident(evals::DATASET_VERSIONS),
             lock: tokio::sync::Mutex::new(()),
+            datasets_lock: tokio::sync::Mutex::new(()),
+            items_lock: tokio::sync::Mutex::new(()),
+            versions_lock: tokio::sync::Mutex::new(()),
             clock: Arc::new(system_clock),
+            available: evals::EVAL_TABLES.iter().map(|(t, _)| *t).collect(),
             #[cfg(test)]
             before_commit: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_available(mut self, available: Vec<&'static str>) -> Self {
+        self.available = available;
+        self
+    }
+
+    /// Loads one of this store's tables, if it opened at start.
+    pub(super) async fn load_table(&self, ident: &TableIdent) -> Result<Table, EvalError> {
+        if !self.available.contains(&ident.name()) {
+            return Err(EvalError::Busy(format!(
+                "eval table {} is unavailable; see the writer's start-up log",
+                ident.name()
+            )));
+        }
+        self.catalog
+            .load_table(ident)
+            .await
+            .map_err(|e| EvalError::Busy(format!("load {ident}: {e}")))
     }
 
     #[cfg(test)]
@@ -298,16 +334,13 @@ impl EvalStore {
         *self.before_commit.lock().unwrap() = Some(hook);
     }
 
-    async fn load(&self) -> Result<Table, ScoreError> {
-        self.catalog
-            .load_table(&self.scores)
-            .await
-            .map_err(|e| ScoreError::Busy(format!("load {}: {e}", self.scores)))
+    async fn load(&self) -> Result<Table, EvalError> {
+        self.load_table(&self.scores).await
     }
 
     /// The writer's resolution of one score: its revision, `None` if deleted or never created.
     #[cfg(test)]
-    pub(crate) async fn resolved(&self, score_id: &str) -> Result<Option<i64>, ScoreError> {
+    pub(crate) async fn resolved(&self, score_id: &str) -> Result<Option<i64>, EvalError> {
         let state = current(&self.load().await?, score_id).await?;
         Ok(state.revision.filter(|_| !state.deleted))
     }
@@ -316,7 +349,7 @@ impl EvalStore {
     pub(crate) async fn create(
         &self,
         items: Vec<(Option<String>, Content)>,
-    ) -> Result<Vec<String>, ScoreError> {
+    ) -> Result<Vec<String>, EvalError> {
         let written_at = (self.clock)();
         let mut seen = std::collections::HashSet::new();
         let mut rows = Vec::with_capacity(items.len());
@@ -339,7 +372,7 @@ impl EvalStore {
     }
 
     /// Appends a `DELETE` row with no read; a delete is terminal, so it needs no precondition.
-    pub(crate) async fn delete(&self, score_id: &str) -> Result<(), ScoreError> {
+    pub(crate) async fn delete(&self, score_id: &str) -> Result<(), EvalError> {
         let row = Row {
             score_id: score_id.to_string(),
             content: None,
@@ -350,7 +383,7 @@ impl EvalStore {
         self.append_unconditional(std::slice::from_ref(&row)).await
     }
 
-    async fn append_unconditional(&self, rows: &[Row]) -> Result<(), ScoreError> {
+    async fn append_unconditional(&self, rows: &[Row]) -> Result<(), EvalError> {
         let first = self.load().await?;
         let file = write_file(&first, rows).await?;
         let _serial = self.lock.lock().await;
@@ -369,7 +402,7 @@ impl EvalStore {
             }
             table = self.load().await?;
         }
-        Err(ScoreError::Busy(format!("commit did not land: {last}")))
+        Err(EvalError::Busy(format!("commit did not land: {last}")))
     }
 
     /// Appends an `UPDATE` at `if_revision + 1` if the score's current revision is `if_revision`.
@@ -378,7 +411,7 @@ impl EvalStore {
         score_id: &str,
         if_revision: i64,
         content: Content,
-    ) -> Result<i64, ScoreError> {
+    ) -> Result<i64, EvalError> {
         let revision = if_revision + 1;
         let hash = content.hash();
         let row = Row {
@@ -396,19 +429,19 @@ impl EvalStore {
             let table = self.load().await?;
             let current = current(&table, score_id).await?;
             if current.deleted {
-                return Err(ScoreError::Conflict {
+                return Err(EvalError::Conflict {
                     message: format!("score {score_id} is deleted"),
                     current_revision: current.revision,
                 });
             }
             let Some(at) = current.revision else {
-                return Err(ScoreError::NotFound(format!("no score {score_id}")));
+                return Err(EvalError::NotFound(format!("no score {score_id}")));
             };
             if at == revision && current.hash.as_deref() == Some(hash.as_str()) {
                 return Ok(revision);
             }
             if at != if_revision {
-                return Err(ScoreError::Conflict {
+                return Err(EvalError::Conflict {
                     message: format!("score {score_id} is at revision {at}, not {if_revision}"),
                     current_revision: Some(at),
                 });
@@ -431,14 +464,14 @@ impl EvalStore {
                 Ok(_) => return Ok(revision),
                 Err(Failure::Conflict) if Instant::now() < deadline => continue,
                 Err(Failure::Conflict) => {
-                    return Err(ScoreError::Busy(format!(
+                    return Err(EvalError::Busy(format!(
                         "score {score_id}: the table kept moving for {CONFLICT_BUDGET:?}"
                     )))
                 }
                 Err(Failure::Absent(e) | Failure::Unknown(e)) => {
                     failures += 1;
                     if failures >= ATTEMPTS {
-                        return Err(ScoreError::Busy(format!("commit did not land: {e}")));
+                        return Err(EvalError::Busy(format!("commit did not land: {e}")));
                     }
                 }
             }
@@ -456,9 +489,9 @@ struct Current {
 }
 
 /// One score's state at the table's snapshot: deleted, else highest `UPDATE`, else revision 1.
-async fn current(table: &Table, score_id: &str) -> Result<Current, ScoreError> {
+async fn current(table: &Table, score_id: &str) -> Result<Current, EvalError> {
     use futures::TryStreamExt;
-    let read = |e: iceberg::Error| ScoreError::Busy(format!("read score {score_id}: {e}"));
+    let read = |e: iceberg::Error| EvalError::Busy(format!("read score {score_id}: {e}"));
     let scan = table
         .scan()
         .select(["score_id", "op", "revision", "content_hash"])
@@ -476,7 +509,7 @@ async fn current(table: &Table, score_id: &str) -> Result<Current, ScoreError> {
         let revisions = batch
             .column_by_name("revision")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
-            .ok_or_else(|| ScoreError::Internal("revision column is not int64".into()))?;
+            .ok_or_else(|| EvalError::Internal("revision column is not int64".into()))?;
         for i in 0..batch.num_rows() {
             // The scan filter may only prune files; rows are filtered here.
             if ids.value(i) != score_id {
@@ -492,7 +525,7 @@ async fn current(table: &Table, score_id: &str) -> Result<Current, ScoreError> {
                     }
                 }
                 other => {
-                    return Err(ScoreError::Internal(format!(
+                    return Err(EvalError::Internal(format!(
                         "score {score_id} has a row with op {other}"
                     )))
                 }
@@ -508,12 +541,12 @@ async fn current(table: &Table, score_id: &str) -> Result<Current, ScoreError> {
     Ok(state)
 }
 
-fn strings(batch: &RecordBatch, name: &str) -> Result<StringArray, ScoreError> {
+pub(super) fn strings(batch: &RecordBatch, name: &str) -> Result<StringArray, EvalError> {
     let column = batch
         .column_by_name(name)
-        .ok_or_else(|| ScoreError::Internal(format!("scan returned no {name}")))?;
+        .ok_or_else(|| EvalError::Internal(format!("scan returned no {name}")))?;
     let column = arrow::compute::cast(column, &DataType::Utf8)
-        .map_err(|e| ScoreError::Internal(format!("{name}: {e}")))?;
+        .map_err(|e| EvalError::Internal(format!("{name}: {e}")))?;
     Ok(column
         .as_any()
         .downcast_ref::<StringArray>()
@@ -521,10 +554,10 @@ fn strings(batch: &RecordBatch, name: &str) -> Result<StringArray, ScoreError> {
         .clone())
 }
 
-fn batch(table: &Table, rows: &[Row]) -> Result<RecordBatch, ScoreError> {
+fn batch(table: &Table, rows: &[Row]) -> Result<RecordBatch, EvalError> {
     let schema = Arc::new(
         iceberg::arrow::schema_to_arrow_schema(table.metadata().current_schema())
-            .map_err(|e| ScoreError::Internal(format!("arrow schema: {e}")))?,
+            .map_err(|e| EvalError::Internal(format!("arrow schema: {e}")))?,
     );
     let text = |f: &dyn Fn(&Row) -> Option<String>| -> ArrayRef {
         Arc::new(rows.iter().map(f).collect::<StringArray>())
@@ -569,7 +602,7 @@ fn batch(table: &Table, rows: &[Row]) -> Result<RecordBatch, ScoreError> {
             }),
             "written_at" => {
                 let DataType::Timestamp(_, tz) = field.data_type() else {
-                    return Err(ScoreError::Internal("written_at is not a timestamp".into()));
+                    return Err(EvalError::Internal("written_at is not a timestamp".into()));
                 };
                 Arc::new(
                     TimestampMicrosecondArray::from(
@@ -579,7 +612,7 @@ fn batch(table: &Table, rows: &[Row]) -> Result<RecordBatch, ScoreError> {
                 )
             }
             other => {
-                return Err(ScoreError::Internal(format!(
+                return Err(EvalError::Internal(format!(
                     "no writer for column {other} ({ty:?})"
                 )))
             }
@@ -587,13 +620,13 @@ fn batch(table: &Table, rows: &[Row]) -> Result<RecordBatch, ScoreError> {
         columns.push(column);
     }
     RecordBatch::try_new(schema, columns)
-        .map_err(|e| ScoreError::Internal(format!("score batch: {e}")))
+        .map_err(|e| EvalError::Internal(format!("score batch: {e}")))
 }
 
 /// Writes the rows as one Parquet file under the table's data path; not yet committed.
-async fn write_file(table: &Table, rows: &[Row]) -> Result<DataFile, ScoreError> {
+async fn write_file(table: &Table, rows: &[Row]) -> Result<DataFile, EvalError> {
     let batch = batch(table, rows)?;
-    let fail = |e: iceberg::Error| ScoreError::Busy(format!("write score file: {e}"));
+    let fail = |e: iceberg::Error| EvalError::Busy(format!("write score file: {e}"));
     let location = DefaultLocationGenerator::new(table.metadata()).map_err(fail)?;
     let path = location.generate_location(None, &format!("{}.parquet", uuid7()));
     let output = table.file_io().new_output(&path).map_err(fail)?;
@@ -609,12 +642,12 @@ async fn write_file(table: &Table, rows: &[Row]) -> Result<DataFile, ScoreError>
     let mut file = files
         .pop()
         .filter(|_| files.is_empty())
-        .ok_or_else(|| ScoreError::Internal("expected one score file".into()))?;
+        .ok_or_else(|| EvalError::Internal("expected one score file".into()))?;
     file.content(DataContentType::Data)
         .partition(Struct::empty())
         .partition_spec_id(table.metadata().default_partition_spec().spec_id());
     file.build()
-        .map_err(|e| ScoreError::Internal(format!("score data file: {e}")))
+        .map_err(|e| EvalError::Internal(format!("score data file: {e}")))
 }
 
 /// A UUIDv7: millisecond time, then random bits; ids sort by creation time.
@@ -670,7 +703,7 @@ mod tests {
             let catalog = crate::common::catalog::catalog_from_config(&self.cfg)
                 .await
                 .unwrap();
-            let store = EvalStore::new(catalog, self.a.scores.clone());
+            let store = EvalStore::new(catalog, self.a.scores.namespace().clone());
             Arc::new(match clock {
                 Some(c) => store.with_clock(c),
                 None => store,
@@ -760,7 +793,7 @@ mod tests {
                 (Some("x".into()), score(1.0)),
             ])
             .await;
-        assert!(matches!(dup, Err(ScoreError::Invalid(_))), "{dup:?}");
+        assert!(matches!(dup, Err(EvalError::Invalid(_))), "{dup:?}");
     }
 
     /// Commits the first append but reports a timeout, and serves the pre-commit table to
@@ -866,7 +899,7 @@ mod tests {
                 stale: std::sync::Mutex::new(None),
                 failed: false.into(),
             }),
-            f.a.scores.clone(),
+            f.a.scores.namespace().clone(),
         );
         let got = late.create(vec![(Some("x".into()), score(0.1))]).await;
         assert!(matches!(&got, Ok(ids) if ids == &["x"]), "{got:?}");
@@ -901,7 +934,7 @@ mod tests {
         assert!(
             matches!(
                 stale,
-                Err(ScoreError::Conflict {
+                Err(EvalError::Conflict {
                     current_revision: Some(3),
                     ..
                 })
@@ -921,7 +954,7 @@ mod tests {
         // Same if_revision, other content: not a retry.
         let other = f.a.update("s", 1, score(0.4)).await;
         assert!(
-            matches!(other, Err(ScoreError::Conflict { .. })),
+            matches!(other, Err(EvalError::Conflict { .. })),
             "{other:?}"
         );
     }
@@ -941,7 +974,7 @@ mod tests {
         assert!(
             matches!(
                 lost,
-                Err(ScoreError::Conflict {
+                Err(EvalError::Conflict {
                     current_revision: Some(2),
                     ..
                 })
@@ -996,7 +1029,7 @@ mod tests {
     async fn a_patch_with_no_visible_create_gets_404() {
         let f = fixture("scores-404").await;
         let r = f.a.update("missing", 1, score(0.9)).await;
-        assert!(matches!(r, Err(ScoreError::NotFound(_))), "{r:?}");
+        assert!(matches!(r, Err(EvalError::NotFound(_))), "{r:?}");
         assert!(f.rows().await.is_empty());
     }
 
@@ -1008,7 +1041,7 @@ mod tests {
         f.a.delete("s").await.unwrap();
         f.a.delete("s").await.unwrap();
         let r = f.a.update("s", 1, score(0.9)).await;
-        assert!(matches!(r, Err(ScoreError::Conflict { .. })), "{r:?}");
+        assert!(matches!(r, Err(EvalError::Conflict { .. })), "{r:?}");
         let table = f.a.load().await.unwrap();
         let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(
             table.scan().build().unwrap().to_arrow().await.unwrap(),
@@ -1046,7 +1079,7 @@ mod tests {
             Box::pin(async move { rival.delete("s").await.unwrap() })
         }));
         let r = f.a.update("s", 1, score(0.9)).await;
-        assert!(matches!(r, Err(ScoreError::Conflict { .. })), "{r:?}");
+        assert!(matches!(r, Err(EvalError::Conflict { .. })), "{r:?}");
         assert!(f.rows().await.iter().all(|r| r.1 != "UPDATE"));
     }
 
