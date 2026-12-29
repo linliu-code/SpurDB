@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod cost;
 pub mod errors;
+pub mod evals;
 pub mod json;
 pub mod params;
 pub mod sql;
@@ -40,15 +41,22 @@ pub trait Reader: Send + Sync {
 pub struct AppState {
     pub read: Arc<dyn Reader>,
     pub prices: Arc<Prices>,
+    /// False in Parquet mode, which has no eval tables: the eval GETs answer 501.
+    pub evals: bool,
 }
 
 impl AppState {
     pub fn new(read: Arc<dyn Reader>, prices: Arc<Prices>) -> Self {
-        Self { read, prices }
+        Self {
+            read,
+            prices,
+            evals: true,
+        }
     }
 }
 
 pub fn router(state: AppState) -> Router {
+    let evals = evals::routes(state.evals);
     Router::new()
         .route("/api/traces", tracked("traces", get(api::list_traces)))
         .route(
@@ -66,6 +74,7 @@ pub fn router(state: AppState) -> Router {
             "/api/spans/{trace_id}/{span_id}",
             tracked("span", get(api::get_span)),
         )
+        .merge(evals)
         .fallback(assets::serve)
         .with_state(state)
         .layer(crate::writer::endpoint::body_idle_timeout())
@@ -94,6 +103,7 @@ fn outcome(s: StatusCode) -> &'static str {
         404 => "not_found",
         400 => "bad_request",
         422 => "too_many_rows",
+        501 => "unsupported",
         503 => "busy",
         504 => "timeout",
         _ => "error",
@@ -151,6 +161,32 @@ mod tests {
     async fn json(r: Response) -> serde_json::Value {
         let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
         serde_json::from_slice(&b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn eval_gets_answer_501_without_eval_tables_and_read_with_them() {
+        let paths = [
+            "/api/v1/datasets",
+            "/api/v1/datasets/d",
+            "/api/v1/datasets/d/items",
+            "/api/v1/datasets/d/items/i",
+            "/api/v1/datasets/d/versions",
+            "/api/v1/datasets/d/versions/1/items",
+            "/api/v1/scores",
+            "/api/v1/scores/s",
+        ];
+        for p in paths {
+            let mut state = AppState::new(Arc::new(Fake(Ok(()))), Arc::new(Prices::default()));
+            state.evals = false;
+            let r = router(state).oneshot(get(p)).await.unwrap();
+            assert_eq!(r.status(), 501, "{p}");
+            assert!(json(r).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("SPURDB_TABLE_FORMAT=iceberg"));
+            let r = app(Ok(())).oneshot(get(p)).await.unwrap();
+            assert_ne!(r.status(), 501, "{p}");
+        }
     }
 
     #[tokio::test]

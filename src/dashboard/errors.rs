@@ -24,6 +24,8 @@ pub enum UiError {
     Invalid(String),
     #[error("not found")]
     NotFound,
+    #[error("{0}")]
+    Unsupported(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -33,6 +35,7 @@ impl UiError {
         match self {
             UiError::BadRequest(_) | UiError::Invalid(_) => StatusCode::BAD_REQUEST,
             UiError::NotFound => StatusCode::NOT_FOUND,
+            UiError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
             UiError::TimedOut => StatusCode::GATEWAY_TIMEOUT,
             UiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             UiError::TooManyRows => StatusCode::UNPROCESSABLE_ENTITY,

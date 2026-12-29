@@ -19,6 +19,7 @@ pub struct Spurdb {
     pub dir: PathBuf,
     pub writer: String,
     pub query_url: String,
+    pub dashboard: String,
     pub read: ReadClient,
     pub http: reqwest::Client,
 }
@@ -90,12 +91,13 @@ impl Spurdb {
             dir,
             writer: format!("http://{}", addr[0]),
             query_url: format!("http://{}", addr[1]),
+            dashboard: format!("http://{}", addr[3]),
             read: ReadClient::connect(&format!("http://{}", addr[1]))
                 .await
                 .unwrap(),
             http: reqwest::Client::new(),
         };
-        for health in [&addr[0], &addr[2]] {
+        for health in [&addr[0], &addr[2], &addr[4]] {
             db.healthy(health).await;
         }
         db
@@ -134,6 +136,18 @@ impl Spurdb {
             None => req,
         };
         let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// A GET on the query service's HTTP API.
+    pub async fn get(&self, path: &str) -> (u16, Value) {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.dashboard))
+            .send()
+            .await
+            .unwrap();
         let status = resp.status().as_u16();
         (status, resp.json().await.unwrap_or(Value::Null))
     }

@@ -18,13 +18,18 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub type Row = Map<String, Value>;
 
 pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
+    rows_capped(batches, MAX_TEXT_BYTES)
+}
+
+/// Text cells cut at `max` bytes; `usize::MAX` keeps every cell whole.
+pub fn rows_capped(batches: &[RecordBatch], max: usize) -> Vec<Row> {
     let mut out = Vec::new();
     for b in batches {
         let schema = b.schema();
         for i in 0..b.num_rows() {
             let mut row = Map::new();
             for (field, col) in schema.fields().iter().zip(b.columns()) {
-                let (v, truncated) = value(col.as_ref(), i);
+                let (v, truncated) = value(col.as_ref(), i, max);
                 row.insert(field.name().clone(), v);
                 if truncated {
                     row.insert(format!("{}_truncated", field.name()), Value::Bool(true));
@@ -36,11 +41,11 @@ pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     out
 }
 
-fn text(s: &str) -> (Value, bool) {
-    if s.len() <= MAX_TEXT_BYTES {
+fn text(s: &str, max: usize) -> (Value, bool) {
+    if s.len() <= max {
         return (Value::String(s.to_string()), false);
     }
-    let mut end = MAX_TEXT_BYTES;
+    let mut end = max;
     while !s.is_char_boundary(end) {
         end -= 1;
     }
@@ -56,14 +61,14 @@ fn float(f: f64) -> Value {
 }
 
 /// The cell, and whether its text was truncated.
-fn value(a: &dyn Array, i: usize) -> (Value, bool) {
+fn value(a: &dyn Array, i: usize, max: usize) -> (Value, bool) {
     if a.is_null(i) {
         return (Value::Null, false);
     }
     let v = match a.data_type() {
-        DataType::Utf8 => return text(a.as_string::<i32>().value(i)),
-        DataType::LargeUtf8 => return text(a.as_string::<i64>().value(i)),
-        DataType::Utf8View => return text(a.as_string_view().value(i)),
+        DataType::Utf8 => return text(a.as_string::<i32>().value(i), max),
+        DataType::LargeUtf8 => return text(a.as_string::<i64>().value(i), max),
+        DataType::Utf8View => return text(a.as_string_view().value(i), max),
         DataType::Boolean => Value::Bool(a.as_boolean().value(i)),
         DataType::Int8 => a.as_primitive::<Int8Type>().value(i).into(),
         DataType::Int16 => a.as_primitive::<Int16Type>().value(i).into(),
@@ -103,18 +108,18 @@ fn value(a: &dyn Array, i: usize) -> (Value, bool) {
             for index in 0..entries.len() {
                 let key = arrow::util::display::array_value_to_string(keys.as_ref(), index)
                     .expect("string map key");
-                let (value, cut) = value(values.as_ref(), index);
+                let (value, cut) = value(values.as_ref(), index, max);
                 object.insert(key, value);
                 truncated |= cut;
             }
             return (Value::Object(object), truncated);
         }
-        DataType::List(_) => list(a.as_list::<i32>().value(i).as_ref()),
-        DataType::LargeList(_) => list(a.as_list::<i64>().value(i).as_ref()),
+        DataType::List(_) => list(a.as_list::<i32>().value(i).as_ref(), max),
+        DataType::LargeList(_) => list(a.as_list::<i64>().value(i).as_ref(), max),
         _ => {
             let f = arrow::util::display::ArrayFormatter::try_new(a, &Default::default());
             return match f {
-                Ok(f) => text(&f.value(i).to_string()),
+                Ok(f) => text(&f.value(i).to_string(), max),
                 Err(_) => (Value::Null, false),
             };
         }
@@ -122,8 +127,8 @@ fn value(a: &dyn Array, i: usize) -> (Value, bool) {
     (v, false)
 }
 
-fn list(a: &dyn Array) -> Value {
-    Value::Array((0..a.len()).map(|i| value(a, i).0).collect())
+fn list(a: &dyn Array, max: usize) -> Value {
+    Value::Array((0..a.len()).map(|i| value(a, i, max).0).collect())
 }
 
 #[cfg(test)]

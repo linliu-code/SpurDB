@@ -248,6 +248,35 @@ A stale `if_revision` gets `409` with `current_revision`, unless the request rep
 | `source` | string | Header row: optional canonical JSON, such as `{table, snapshot_id, query}`; stored, not verified |
 | `written_at` | timestamptz | Server time of the publish |
 
+### Reading eval records over HTTP
+
+The query service serves reads on the UI listener (`SPURDB_DASHBOARD_HOST`, `8080` by default); writes stay on the writer (`4318`). Each GET runs a query over the relation in [Query Schema](#query-schema) that it names, so the API and SQL return the same rows:
+
+| Route | Relation | Page key | Filters |
+|---|---|---|---|
+| `GET /api/v1/datasets` | `datasets` | `dataset_id` | `status` |
+| `GET /api/v1/datasets/{dataset_id}` | `datasets` | | |
+| `GET /api/v1/datasets/{dataset_id}/items` | `dataset_items` | `item_id` | `status` |
+| `GET /api/v1/datasets/{dataset_id}/items/{item_id}` | `dataset_items` | | |
+| `GET /api/v1/datasets/{dataset_id}/versions` | `dataset_versions` | `version` | |
+| `GET /api/v1/datasets/{dataset_id}/versions/{version}/items` | `dataset_version_items` | `item_id` | |
+| `GET /api/v1/scores` | `scores` | `score_id` | `subject_type`, `subject_id`, `trace_id`, `name`, `value_type`, `source`, `evaluator_name`, `evaluator_version`, `created_from`, `created_to` |
+| `GET /api/v1/scores/{score_id}` | `scores` | | |
+
+A list returns `{"rows": [...], "next_cursor": "..."}`, at most `limit` rows (1 to 50, default 50) in page-key order. Pass `next_cursor` back as `cursor` for the next page; it is `null` on the last page. The cursor holds the last page key, so items added or deleted between pages never shift another item across a page boundary. `created_from` and `created_to` are RFC 3339 times, compared to `created_at` as `[from, to)`. A single-record GET, or a list under a dataset or version that does not exist, returns `404`; a deleted item or score is not found. An unknown query parameter returns `400`.
+
+Columns stored as JSON text (`metadata`, `input`, `expected_output`, `input_schema`, `expected_output_schema`, a version's `source`) are returned as JSON. A stored null leaves the key out, so an omitted `expected_output` has no key while JSON `null` is `"expected_output": null`. Values are never truncated, up to the writer's 8 MiB request limit. In Parquet mode every eval GET answers `501`, as the writer does.
+
+```bash
+curl -s -X POST localhost:4318/api/v1/datasets -H 'content-type: application/json' \
+  -d '{"dataset_id": "qa", "name": "qa"}'
+curl -s -X POST localhost:4318/api/v1/datasets/qa/items -H 'content-type: application/json' \
+  -d '{"items": [{"item_id": "q1", "input": {"question": "2+2"}, "expected_output": "4"}]}'
+curl -s -X POST localhost:4318/api/v1/datasets/qa/versions
+sleep 2  # reads see writes after the next catalog refresh
+curl -s 'localhost:8080/api/v1/datasets/qa/versions/1/items?limit=10'
+```
+
 ## Query Schema
 
 These relations are queryable:

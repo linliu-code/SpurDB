@@ -37,7 +37,8 @@ pub async fn prepare(
         .await?
         .with_timeout(ui.read_timeout);
     let prices = Prices::load(ui.model_prices.as_deref())?;
-    let state = AppState::new(Arc::new(read), Arc::new(prices));
+    let mut state = AppState::new(Arc::new(read), Arc::new(prices));
+    state.evals = matches!(cfg.source, ReadSource::Iceberg(_));
     let source = match cfg.source {
         ReadSource::Iceberg(ice) => {
             tracing::info!(iceberg = %ice.describe(), "iceberg source");

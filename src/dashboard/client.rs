@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use arrow::record_batch::RecordBatch;
+use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::FlightInfo;
 use futures::TryStreamExt;
@@ -15,6 +16,8 @@ use super::errors::{from_flight, UiError};
 
 const BUSY_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(75);
+/// Above tonic's 4 MiB default: one eval row can hold an 8 MiB writer body (design §5.3).
+const MAX_DECODE_BYTES: usize = 32 << 20;
 
 pub struct ReadClient {
     channel: Channel,
@@ -51,7 +54,10 @@ impl ReadClient {
 
     pub async fn query(&self, sql: &str) -> Result<Vec<RecordBatch>, UiError> {
         self.bounded(retry_busy(|| async {
-            let mut c = FlightSqlServiceClient::new(self.channel.clone());
+            let mut c = FlightSqlServiceClient::new_from_inner(
+                FlightServiceClient::new(self.channel.clone())
+                    .max_decoding_message_size(MAX_DECODE_BYTES),
+            );
             let info = c
                 .execute(sql.to_string(), None)
                 .await

@@ -29,7 +29,7 @@ pub struct TimeRange {
     pub to: DateTime<Utc>,
 }
 
-fn parse_ts(name: &str, v: &str) -> Result<DateTime<Utc>, UiError> {
+pub fn parse_ts(name: &str, v: &str) -> Result<DateTime<Utc>, UiError> {
     DateTime::parse_from_rfc3339(v)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|_| bad(format!("{name} must be an RFC 3339 timestamp")))
