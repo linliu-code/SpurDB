@@ -38,7 +38,8 @@ if [ ! -d "$dir" ]; then
   tmp=$(mktemp -d "$dir.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   archive="$tmp/duckdb-static-libs-$asset.tar.gz"
-  curl -fsSL -o "$archive" "https://github.com/duckdb/duckdb/releases/download/$version/duckdb-static-libs-$asset.tar.gz"
+  # GitHub release downloads return an occasional 502.
+  curl -fsSL --retry 3 --retry-all-errors -o "$archive" "https://github.com/duckdb/duckdb/releases/download/$version/duckdb-static-libs-$asset.tar.gz"
   echo "$sha  $archive" | shasum -a 256 -c - >&2
   tar -xzf "$archive" -C "$tmp"
   rm "$archive"
