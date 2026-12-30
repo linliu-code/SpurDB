@@ -21,6 +21,7 @@ exempt=(
   # Generated: lockfiles, and cargo-dist's release workflow (its own MIT/Apache header).
   ':!Cargo.lock'
   ':!dashboard/package-lock.json'
+  ':!python/uv.lock'
   ':!.github/workflows/release.yml'
   # License texts and third-party notices, kept verbatim.
   ':!LICENSE.txt'

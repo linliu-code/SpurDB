@@ -16,6 +16,7 @@ exempt=(
   ':!scripts/check-terminology.sh'
   ':!Cargo.lock'
   ':!dashboard/package-lock.json'
+  ':!python/uv.lock'
 )
 
 git grep -n -I -i -e "$banned" -- . "${exempt[@]}"
