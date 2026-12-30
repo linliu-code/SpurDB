@@ -12,6 +12,7 @@ COMPLETED needs every member's highest attempt to be final.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import threading
 from urllib.parse import parse_qs, unquote
@@ -50,10 +51,20 @@ class FakeServer:
         self.requests: list[tuple[str, str, object]] = []
         self.faults: list[tuple[str, str, int]] = []
         self.stale_run_reads = 0
+        # Version item reads answer 404 this many times, as a version published just now does.
+        self.unseen_version_reads = 0
         # A read that misses committed results, as a resume right after a crash can see before a catalog refresh.
         self.hide_results = False
         self.derive = result_id
         self._lock = threading.Lock()
+        self._snapshot: tuple[dict, dict] | None = None
+        self._refresh_every = 0
+        self._reads = 0
+
+    def lag(self, refresh_every: int) -> None:
+        # Run and result reads serve a copy of the state, refreshed every `refresh_every` such reads.
+        self._refresh_every, self._reads = refresh_every, 0
+        self._snapshot = (copy.deepcopy(self.runs), copy.deepcopy(self.results))
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -72,10 +83,23 @@ class FakeServer:
                     return _reply(f[2], {"error": "injected"})
             query = {k: v[0] for k, v in parse_qs(request.url.query.decode()).items()}
             parts = path.strip("/").split("/")[2:]
+            if request.method == "GET" and parts[:2] == ["experiments", "runs"] and self._snapshot is not None:
+                self._reads += 1
+                if self._reads % self._refresh_every == 0:
+                    self._snapshot = (copy.deepcopy(self.runs), copy.deepcopy(self.results))
+                live = self.runs, self.results
+                self.runs, self.results = self._snapshot
+                try:
+                    return self._route(request.method, parts, body, query)
+                finally:
+                    self.runs, self.results = live
             return self._route(request.method, parts, body, query)
 
     def _route(self, method: str, p: list[str], body, q) -> httpx.Response:
         if p[:1] == ["datasets"] and method == "GET":
+            if self.unseen_version_reads:
+                self.unseen_version_reads -= 1
+                return _reply(404, {"error": "not found"})
             return self._page(self.items, q)
         if p[:2] == ["experiments", "runs"]:
             if len(p) == 2 and method == "POST":

@@ -43,6 +43,31 @@ async def test_resume_runs_only_absent_items_and_completes():
     assert (summary.succeeded, summary.failed, summary.skipped, summary.missing) == (3, 1, 1, 0)
 
 
+async def test_resume_waits_for_reads_to_show_results_acknowledged_before_it():
+    server = FakeServer(ITEMS)
+    server.seed_run(RUN)
+    server.lag(refresh_every=3)
+    for n in range(4):
+        server.seed_result(RUN, f"i{n}", 1, "SUCCEEDED", n * 2)
+    task, calls = calls_recorder()
+    summary = await run(server, task=task, run_id=RUN, resume=True)
+    assert calls == [("i4", 1)]
+    assert (summary.status, summary.publication_failures, summary.succeeded) == ("COMPLETED", 0, 5)
+
+
+async def test_resume_retries_its_barrier_when_reads_show_an_older_revision():
+    server = FakeServer(ITEMS[:2])
+    server.seed_run(RUN)
+    server.lag(refresh_every=3)
+    server.runs[RUN].update(revision=2, metadata={"team": "b"})
+    task, calls = calls_recorder()
+    summary = await run(server, task=task, run_id=RUN, resume=True)
+    patches = [b for m, p, b in server.requests if m == "PATCH"]
+    assert [b["if_revision"] for b in patches] == [1, 2, 3]
+    assert patches[1]["metadata"] == {"team": "b"}
+    assert (summary.status, sorted(calls)) == ("COMPLETED", [("i0", 1), ("i1", 1)])
+
+
 async def test_retry_failed_reruns_failed_and_skipped_items_as_a_new_attempt():
     server = seeded()
     task, calls = calls_recorder()
@@ -102,8 +127,9 @@ async def test_finalize_keeps_the_original_start_and_merges_evaluator_failures()
         raise KeyError("k")
 
     summary = await run(server, task=lambda i, c: 1, evaluators=[boom], run_id=RUN, resume=True)
-    (patch,) = [b for m, p, b in server.requests if m == "PATCH"]
-    assert patch["started_at"] == "2026-12-30T10:00:00.000001Z" and patch["if_revision"] == 1
+    barrier, patch = [b for m, p, b in server.requests if m == "PATCH"]
+    assert (barrier["status"], barrier["if_revision"], barrier["metadata"]["evaluator_failures"]) == ("RUNNING", 1, old)
+    assert patch["started_at"] == "2026-12-30T10:00:00.000001Z" and patch["if_revision"] == 2
     assert patch["metadata"]["team"] == "a"
     got = [(f["item_id"], f["evaluator_name"]) for f in patch["metadata"]["evaluator_failures"]]
     assert sorted(got) == [("i0", "boom"), ("i1", "boom"), ("i9", "x")]

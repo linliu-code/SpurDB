@@ -295,3 +295,10 @@ async def test_a_partial_batch_waits_for_more_rows_instead_of_going_early():
     await run(server, task=task, publish_batch=3, publish_interval=2.0)
     sizes = [len(b["results"]) for m, p, b in server.requests if m == "POST" and p.endswith("/results")]
     assert sizes == [3, 3]
+
+
+async def test_a_version_published_just_now_is_waited_for_until_reads_show_it():
+    server = FakeServer(ITEMS)
+    server.unseen_version_reads = 2
+    summary = await run(server, task=lambda input, ctx: input["q"] * 2)
+    assert (summary.status, summary.succeeded) == ("COMPLETED", 5)

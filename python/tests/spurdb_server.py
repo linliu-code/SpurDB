@@ -69,7 +69,7 @@ def binary() -> str:
     return path
 
 
-def start() -> Spurdb:
+def start(read_refresh_ms: int = 0) -> Spurdb:
     exe = binary()
     d = Path(tempfile.mkdtemp(prefix="spurdb-evals-e2e-"))
     addr = _free_ports(6)
@@ -83,7 +83,7 @@ def start() -> Spurdb:
         "SPURDB_GRPC_ADDR": addr[5],
         "SPURDB_QUERY_CACHE_DIR": str(d / "cache"),
         "SPURDB_ICEBERG_COMMIT_INTERVAL_MS": "0",
-        "SPURDB_QUERY_CATALOG_PRE_FETCH_MS": "0",
+        "SPURDB_QUERY_CATALOG_PRE_FETCH_MS": str(read_refresh_ms),
         "SPURDB_TRACE_TABLE_NAME": "traces_table",
     })
     log = open(d / "spurdb.log", "ab")  # noqa: SIM115 - the child owns it for its lifetime

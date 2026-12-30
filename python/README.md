@@ -71,7 +71,7 @@ other examples keep running.
 
 **Evaluators** take `(input, output, expected_output, metadata, ctx)`, run only on SUCCEEDED results, and return a
 `Score`, a dict with `name` and `value`, a list of either, or `None`. A value is numeric, boolean or categorical
-(a string). `value_type` can be set to override the type inferred from the value. Name and version identify an
+(a string). `value_type`, if set, must match the type inferred from the value, or the score is invalid. Name and version identify an
 evaluator. Bump the version when you change it, so a resume scores again instead of keeping the old scores. An
 evaluator that raises, times out or returns an invalid score is an evaluator failure. It writes no score, leaves the
 result SUCCEEDED, and is listed in the run's `metadata.evaluator_failures`.
@@ -112,7 +112,9 @@ summary = await run_experiment(client, run_id=run_id, resume=True, dataset_id="q
                                configuration={"model": "small"})
 ```
 
-Items with a SUCCEEDED result are not run again; an evaluator that has no scores on such a result runs on its
+Reads lag writes by a catalog refresh, so resume first writes a run revision and waits (up to `verify_timeout`)
+until reads show it; results acknowledged before the crash are then visible. Items with a SUCCEEDED result are not
+run again; an evaluator that has no scores on such a result runs on its
 recorded output. Items with no result run as attempt 1, and a RUNNING result runs as the next attempt. FAILED and
 SKIPPED items are kept unless `retry_failed=True`. Only a PENDING or RUNNING run can be resumed: a COMPLETED or
 CANCELLED run is final. [`examples/resume_and_cancel.py`](examples/resume_and_cancel.py) kills a run midway and
@@ -133,8 +135,8 @@ cancels and the second exits at once. In-flight items are dropped. Acknowledged 
 
 ## Summary and exit status in CI
 
-`run_experiment` returns an `ExperimentSummary` with `status`, `members`, `succeeded`, `failed`, `skipped`,
-`missing`, `evaluator_failures`, `publication_failures` and `counts_verified`. The counts come from the server when it
+`run_experiment` returns an `ExperimentSummary` with `run_id`, `status`, `members`, `succeeded`, `failed`, `skipped`,
+`missing`, `evaluator_failures`, `publication_failures`, `trace_flush_ok` and `counts_verified`. The counts come from the server when it
 confirms them (`counts_verified=True`), otherwise from the runner's own tally. `summary.exit_code()` is a bit set:
 
 | Bit | Meaning |

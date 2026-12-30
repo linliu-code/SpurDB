@@ -17,7 +17,8 @@ EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 @pytest.fixture
 def db():
-    server = spurdb_server.start()
+    # The server default, as a user runs it: reads refresh every 1s, so the examples see lagging reads.
+    server = spurdb_server.start(read_refresh_ms=1000)
     yield server
     spurdb_server.stop(server)
 
@@ -36,8 +37,13 @@ def test_compare_configs_runs_two_configurations_and_shows_the_difference(db):
     assert re.search(r"^candidate: COMPLETED succeeded=2 failed=1 correct=2/2 .* exit_code=0$", out, re.M), out
 
 
-def test_resume_and_cancel_resumes_without_rerunning_succeeded_items(db):
-    out = run_example(db, "resume_and_cancel.py")
+def test_resume_and_cancel_resumes_without_rerunning_succeeded_items():
+    # A 5s refresh hides the results acknowledged in the second before the kill, unless resume waits for them.
+    db = spurdb_server.start(read_refresh_ms=5000)
+    try:
+        out = run_example(db, "resume_and_cancel.py")
+    finally:
+        spurdb_server.stop(db)
     assert re.search(r"^cancel: CANCELLED succeeded=\d+ exit_code=8$", out, re.M), out
     assert re.search(r"still RUNNING$", out, re.M), out
     m = re.search(r"^resume: COMPLETED succeeded=12 task_calls_this_session=(\d+) exit_code=0$", out, re.M)

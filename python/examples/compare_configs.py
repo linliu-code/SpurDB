@@ -13,6 +13,7 @@ import operator
 import os
 import re
 import sys
+import uuid
 
 import httpx
 
@@ -20,6 +21,8 @@ from spurdb_evals import Score, SpurDBClient, evaluator, run_experiment, setup_t
 
 WRITE = os.environ.get("SPURDB_WRITE_URL", "http://localhost:4318")
 READ = os.environ.get("SPURDB_READ_URL", "http://localhost:8080")
+# A fresh dataset id per run, so the example can run again against the same server.
+DATASET = f"arithmetic-{uuid.uuid4().hex[:8]}"
 
 ITEMS = [
     {"item_id": "q1", "input": {"question": "2+2"}, "expected_output": "4"},
@@ -31,9 +34,9 @@ ITEMS = [
 def publish_dataset() -> int:
     """The SDK reads datasets; creating one is a few plain API calls."""
     with httpx.Client(base_url=WRITE) as http:
-        http.post("/api/v1/datasets", json={"dataset_id": "arithmetic", "name": "arithmetic"}).raise_for_status()
-        http.post("/api/v1/datasets/arithmetic/items", json={"items": ITEMS}).raise_for_status()
-        reply = http.post("/api/v1/datasets/arithmetic/versions")
+        http.post("/api/v1/datasets", json={"dataset_id": DATASET, "name": DATASET}).raise_for_status()
+        http.post(f"/api/v1/datasets/{DATASET}/items", json={"items": ITEMS}).raise_for_status()
+        reply = http.post(f"/api/v1/datasets/{DATASET}/versions")
         reply.raise_for_status()
         return reply.json()["version"]
 
@@ -66,7 +69,7 @@ def exact_match(input, output, expected_output, metadata, ctx):
 
 async def complete(prompt: str) -> str:
     """Stand-in for a model call, e.g. `await client.messages.create(...)`; returns a 1-5 grade."""
-    return "5" if prompt.endswith("correct") else "2"
+    return "5" if prompt.endswith(": correct") else "2"
 
 
 @evaluator(name="llm_judge", version="1")
@@ -95,7 +98,7 @@ async def main() -> int:
     async with SpurDBClient(WRITE, READ) as client:
         for name, task, model in (("baseline", baseline, "small"), ("candidate", candidate, "large")):
             summary = await run_experiment(
-                client, dataset_id="arithmetic", dataset_version=version, name=name, task=task,
+                client, dataset_id=DATASET, dataset_version=version, name=name, task=task,
                 evaluators=[exact_match, llm_judge], configuration={"model": model}, tracer_provider=provider,
             )
             correct = await correct_scores(client, summary)

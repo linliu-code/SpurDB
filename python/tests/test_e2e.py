@@ -128,3 +128,32 @@ async def check_run(db, http):
     judge_tree = await eventually(lambda: http.get(f"{db.dashboard}/api/traces/{judged['trace_id']}"))
     assert [n["name"] for n, _ in walk(judge_tree["spans"])] == ["experiment.evaluator"]
     provider.shutdown()
+
+
+async def test_resume_sees_results_acknowledged_after_the_last_read_refresh():
+    db = spurdb_server.start(read_refresh_ms=3000)
+    try:
+        async with httpx.AsyncClient() as http, SpurDBClient(db.writer, db.dashboard) as client:
+            ok(await http.post(f"{db.writer}/api/v1/datasets", json={"dataset_id": "lag", "name": "lag"}))
+            ok(await http.post(f"{db.writer}/api/v1/datasets/lag/items", json={"items": ITEMS}))
+            version = ok(await http.post(f"{db.writer}/api/v1/datasets/lag/versions"))["version"]
+            now = "2026-12-30T10:00:00.000001Z"
+            await client.create_run({"run_id": "lag-run", "dataset_id": "lag", "dataset_version": version,
+                                     "status": "RUNNING", "name": "lag", "started_at": now})
+            # Polled every 0.25s, so a read refresh happened just now and the next is ~3s away.
+            await eventually(lambda: http.get(f"{db.dashboard}/api/v1/experiments/runs/lag-run"))
+            items = [i async for i in client.iter_version_items("lag", version)]
+            await client.write_results("lag-run", [
+                {"item_id": i["item_id"], "attempt": 1, "item_revision": i["item_revision"],
+                 "item_revision_id": i["item_revision_id"], "status": "SUCCEEDED", "actual_output": 0,
+                 "started_at": now, "finished_at": now}
+                for i in items[:3]
+            ])
+            calls = []
+            summary = await run_experiment(client, dataset_id="lag", dataset_version=version, name="lag",
+                                           task=lambda input, ctx: calls.append(ctx.item_id) or 0,
+                                           run_id="lag-run", resume=True)
+    finally:
+        spurdb_server.stop(db)
+    assert sorted(calls) == sorted(i["item_id"] for i in items[3:])
+    assert (summary.status, summary.publication_failures, summary.succeeded) == ("COMPLETED", 0, 5)

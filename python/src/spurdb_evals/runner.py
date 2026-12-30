@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable, Sequence
 from opentelemetry import trace
 
 from spurdb_evals.client import SpurDBClient
-from spurdb_evals.errors import ApiError
+from spurdb_evals.errors import ApiError, Conflict, NotFound
 from spurdb_evals.evaluators import Evaluator, Score, normalize_scores
 from spurdb_evals.ids import canonical_json
 from spurdb_evals.ids import result_id as derive_result_id
@@ -392,21 +392,33 @@ async def run_experiment(
     if resume:
         if not run_id:
             raise ValueError("resume=True needs the run_id of the run to resume")
-        existing = await client.get_run(run_id)
-        _check_resumable(existing, dataset_id, dataset_version, configuration)
-        revision = existing["revision"]
-        fixed = {"name": name, "started_at": existing.get("started_at") or _now()}
-        if (description if description is not None else existing.get("description")) is not None:
-            fixed["description"] = description if description is not None else existing["description"]
-        old_meta = existing.get("metadata") or {}
+        # Reads lag writes. Writing a run revision and reading it back is a barrier: the run and its
+        # results share one table, so a read at that revision holds every result acknowledged before it.
+        existing = await _await_revision(client, run_id, 1, verify_timeout)
+        while True:
+            _check_resumable(existing, dataset_id, dataset_version, configuration)
+            fixed = {"name": name, "started_at": existing.get("started_at") or _now()}
+            if (description if description is not None else existing.get("description")) is not None:
+                fixed["description"] = description if description is not None else existing["description"]
+            old_meta = existing.get("metadata") or {}
+            body = {"if_revision": existing["revision"], "status": "RUNNING", **fixed}
+            if old_meta:
+                body["metadata"] = old_meta
+            try:
+                revision = (await client.update_run(run_id, body))["revision"]
+            except Conflict as e:
+                if e.current_revision is None or e.current_revision <= existing["revision"]:
+                    raise
+                existing = await _await_revision(client, run_id, e.current_revision, verify_timeout)
+                continue
+            existing = await _await_revision(client, run_id, revision, verify_timeout)
+            break
         prior_failures = list(old_meta.get("evaluator_failures") or [])
         if metadata is None:
             metadata = {k: v for k, v in old_meta.items() if k != "evaluator_failures"} or None
         async for r in client.iter_results(run_id):
             if r["item_id"] not in prior or r["attempt"] > prior[r["item_id"]]["attempt"]:
                 prior[r["item_id"]] = r
-        if existing["status"] == "PENDING":
-            revision = (await client.update_run(run_id, {"if_revision": revision, "status": "RUNNING", **fixed}))["revision"]
     else:
         run_id = run_id or uuid.uuid4().hex
         fixed = {"name": name, "started_at": _now()}
@@ -421,6 +433,8 @@ async def run_experiment(
         revision = (await client.create_run(create))["revision"]
     if on_run_created is not None:
         on_run_created(run_id)
+    # The write side accepted the version, so a 404 here is a read that has not caught up yet.
+    await _await_version(client, dataset_id, dataset_version, verify_timeout)
 
     publish_max_bytes = min(publish_max_bytes, SERVER_BODY_BYTES)
     results = _Publisher(lambda rows: client.write_results(run_id, rows), publish_batch, publish_interval,
@@ -525,6 +539,33 @@ async def run_experiment(
         await asyncio.shield(finishing)
         raise asyncio.CancelledError
     return await asyncio.shield(finishing)
+
+
+async def _await_version(client: SpurDBClient, dataset_id: str, version: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            async for _ in client.iter_version_items(dataset_id, version):
+                break
+            return
+        except NotFound:
+            if time.monotonic() >= deadline:
+                raise
+        await asyncio.sleep(_VERIFY_POLL)
+
+
+async def _await_revision(client: SpurDBClient, run_id: str, revision: int, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            run = await client.get_run(run_id)
+            if run.get("revision", 0) >= revision:
+                return run
+        except NotFound:
+            pass
+        if time.monotonic() >= deadline:
+            raise ResumeRejected(f"run {run_id} was not readable at revision {revision} within {timeout}s")
+        await asyncio.sleep(_VERIFY_POLL)
 
 
 async def _verify(client: SpurDBClient, run_id: str, status: str, expected: dict, timeout: float):
