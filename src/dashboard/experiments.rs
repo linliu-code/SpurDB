@@ -219,9 +219,42 @@ fn ctes(runs: &[String], r: &Rules) -> Result<String, UiError> {
          CASE WHEN value_type <> 'NUMERIC' THEN NULL {num} WHEN k = 1 THEN n_mean END AS num, \
          CASE WHEN value_type <> 'BOOLEAN' THEN NULL {boolean} WHEN k = 1 THEN b_any END AS bool, \
          CASE WHEN value_type = 'CATEGORICAL' AND k = 1 THEN c_one END AS cat FROM ex), \
-         evt AS (SELECT DISTINCT run_id, trace_id FROM sc WHERE trace_id IS NOT NULL AND trace_id IS DISTINCT FROM app_trace)",
+         evt AS (SELECT DISTINCT run_id, trace_id FROM sc WHERE trace_id IS NOT NULL AND trace_id IS DISTINCT FROM app_trace), \
+         win AS (SELECT min(ts) - INTERVAL '1 day' AS lo, max(ts) + INTERVAL '1 day' AS hi FROM (\
+         SELECT started_at AS ts FROM sel UNION ALL SELECT finished_at FROM sel UNION ALL SELECT created_at FROM sel \
+         UNION ALL SELECT created_at FROM sc WHERE trace_id IS NOT NULL) AS w)",
         runs = in_list(runs)?,
     ))
+}
+
+const IN_WINDOW: &str = "start_time >= (SELECT lo FROM win) AND start_time <= (SELECT hi FROM win)";
+
+/// Spans of the selected traces: a time-bounded scan, plus an unbounded one only for the
+/// ids the window missed, since result and trace times are client values.
+fn trace_source(missing: &[String]) -> Result<String, UiError> {
+    let mut tl = format!("tl AS (SELECT * FROM traces_latest WHERE {IN_WINDOW}");
+    if !missing.is_empty() {
+        tl.push_str(&format!(
+            " UNION ALL SELECT * FROM traces_latest WHERE trace_id IN ({}) AND NOT ({IN_WINDOW})",
+            in_list(missing)?
+        ));
+    }
+    tl.push(')');
+    Ok(tl)
+}
+
+/// Selected application and evaluator trace ids with no span in the window.
+async fn missing_traces(s: &AppState, with: &str) -> Result<Vec<String>, UiError> {
+    let sql = format!(
+        "WITH {with}, ids AS (SELECT trace_id FROM sel WHERE trace_id IS NOT NULL UNION SELECT trace_id FROM evt) \
+         SELECT trace_id FROM ids EXCEPT SELECT trace_id FROM traces_latest \
+         WHERE {IN_WINDOW} AND trace_id IN (SELECT trace_id FROM ids)"
+    );
+    let rows = select(s, &sql, &[]).await?;
+    Ok(rows
+        .iter()
+        .map(|r| str_of(r, "trace_id").to_string())
+        .collect())
 }
 
 const METRICS: [(&str, &str); 5] = [
@@ -271,6 +304,7 @@ async fn summaries(
         .collect();
     let with = ctes(&ids, r)?;
     let list = in_list(&ids)?;
+    let tl = trace_source(&missing_traces(s, &with).await?)?;
     let groups_sql = format!(
         "WITH {with} SELECT run_id, name, value_type, source, evaluator_name, evaluator_version, \
          count(num) + count(bool) + count(cat) AS scored, \
@@ -284,15 +318,15 @@ async fn summaries(
          GROUP BY run_id, name, value_type, source, evaluator_name, evaluator_version, cat ORDER BY cat"
     );
     let metrics_sql = format!(
-        "WITH {with}, \
+        "WITH {with}, {tl}, \
          dur AS (SELECT run_id, CAST(epoch_ms(finished_at) - epoch_ms(started_at) AS DOUBLE) AS ms FROM sel \
          WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), \
          app AS (SELECT sel.run_id, CAST(CASE WHEN sel.span_id IS NOT NULL \
          THEN max(CASE WHEN t.span_id = sel.span_id THEN epoch_ms(t.end_time) - epoch_ms(t.start_time) END) \
          ELSE max(epoch_ms(t.end_time)) - min(epoch_ms(t.start_time)) END AS DOUBLE) AS ms \
-         FROM sel JOIN traces_latest AS t ON t.trace_id = sel.trace_id GROUP BY sel.run_id, sel.result_id, sel.span_id), \
+         FROM sel JOIN tl AS t ON t.trace_id = sel.trace_id GROUP BY sel.run_id, sel.result_id, sel.span_id), \
          ev AS (SELECT evt.run_id, CAST(max(epoch_ms(t.end_time)) - min(epoch_ms(t.start_time)) AS DOUBLE) AS ms \
-         FROM evt JOIN traces_latest AS t ON t.trace_id = evt.trace_id GROUP BY evt.run_id, evt.trace_id) \
+         FROM evt JOIN tl AS t ON t.trace_id = evt.trace_id GROUP BY evt.run_id, evt.trace_id) \
          SELECT 'task_duration' AS metric, run_id, count(ms) AS n, avg(ms) AS mean, \
          percentile_cont(0.5) WITHIN GROUP (ORDER BY ms) AS median FROM dur GROUP BY run_id \
          UNION ALL SELECT 'application_latency', run_id, count(ms), avg(ms), \
@@ -301,7 +335,7 @@ async fn summaries(
          percentile_cont(0.5) WITHIN GROUP (ORDER BY ms) FROM ev GROUP BY run_id"
     );
     let cost_sql = format!(
-        "WITH {with}, \
+        "WITH {with}, {tl}, \
          tr AS (SELECT DISTINCT run_id, 'application_cost' AS side, trace_id FROM sel WHERE trace_id IS NOT NULL \
          UNION ALL SELECT run_id, 'evaluator_cost', trace_id FROM evt) \
          SELECT 'model' AS kind, tr.run_id, tr.side, t.provided_model_name AS model, \
@@ -309,11 +343,11 @@ async fn summaries(
          CAST(sum(CASE WHEN t.cost_total IS NULL THEN t.usage_input END) AS DOUBLE) AS usage_input, \
          CAST(sum(CASE WHEN t.cost_total IS NULL THEN t.usage_output END) AS DOUBLE) AS usage_output, \
          CAST(NULL AS BIGINT) AS n \
-         FROM tr JOIN traces_latest AS t ON t.trace_id = tr.trace_id GROUP BY tr.run_id, tr.side, t.provided_model_name \
+         FROM tr JOIN tl AS t ON t.trace_id = tr.trace_id GROUP BY tr.run_id, tr.side, t.provided_model_name \
          UNION ALL SELECT 'n', tr.run_id, tr.side, NULL, NULL, NULL, NULL, \
          count(DISTINCT CASE WHEN t.cost_total IS NOT NULL OR t.usage_input IS NOT NULL \
          OR t.usage_output IS NOT NULL THEN t.trace_id END) \
-         FROM tr JOIN traces_latest AS t ON t.trace_id = tr.trace_id GROUP BY tr.run_id, tr.side"
+         FROM tr JOIN tl AS t ON t.trace_id = tr.trace_id GROUP BY tr.run_id, tr.side"
     );
     let run_scores_sql = format!(
         "SELECT * FROM scores WHERE subject_type = 'EXPERIMENT_RUN' AND subject_id IN ({list}) ORDER BY score_id"
@@ -890,4 +924,23 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
         })
         .collect();
     Ok(Json(json!({ "rows": rows, "next_cursor": next })).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traces_are_read_in_the_run_window_plus_only_the_missing_ids() {
+        let window = "start_time >= (SELECT lo FROM win) AND start_time <= (SELECT hi FROM win)";
+        let none = trace_source(&[]).unwrap();
+        assert!(none.contains(window), "{none}");
+        assert!(!none.contains("trace_id IN"), "{none}");
+        let some = trace_source(&["t'1".into(), "t2".into()]).unwrap();
+        assert!(some.starts_with(&none[..none.len() - 1]), "{some}");
+        assert!(
+            some.contains(&format!("UNION ALL SELECT * FROM traces_latest WHERE trace_id IN ('t''1', 't2') AND NOT ({window})")),
+            "{some}"
+        );
+    }
 }
