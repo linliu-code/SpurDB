@@ -84,7 +84,11 @@ async fn all_pages(db: &Spurdb, path: &str, limit: usize) -> Vec<Value> {
         assert_eq!(status, 200, "{url}: {page}");
         let rows = page["rows"].as_array().unwrap();
         assert!(rows.len() <= limit, "{url}: {page}");
-        out.extend(rows.iter().cloned());
+        // Run rows carry their counts, which the relation does not; tests/experiment_dashboard.rs checks them.
+        out.extend(rows.iter().cloned().map(|mut r| {
+            r.as_object_mut().unwrap().remove("counts");
+            r
+        }));
         match page["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => return out,

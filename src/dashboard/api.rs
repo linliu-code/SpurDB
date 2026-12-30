@@ -339,7 +339,11 @@ fn group_lower_bound(
     (total, est, partial)
 }
 
-fn cost_tile(provided: Option<f64>, models: &[Row], prices: &super::cost::Prices) -> Value {
+pub(super) fn cost_tile(
+    provided: Option<f64>,
+    models: &[Row],
+    prices: &super::cost::Prices,
+) -> Value {
     let parts: Vec<Part> = models.iter().map(part_of).collect();
     let (total, est, partial) = group_lower_bound(provided, &parts, prices);
     json!({ "cost_total": total, "cost_estimated": est, "cost_partial": partial })

@@ -65,7 +65,8 @@ pub fn routes(available: bool) -> Router<AppState> {
         .route(
             "/api/v1/experiments/runs/{run_id}/results/{result_id}",
             tracked("experiment_result", get(get_result)),
-        );
+        )
+        .merge(super::experiments::routes());
     if available {
         return routes;
     }
@@ -81,8 +82,8 @@ const DATASET_JSON: &[&str] = &["metadata", "input_schema", "expected_output_sch
 const ITEM_JSON: &[&str] = &["input", "expected_output", "metadata"];
 const VERSION_JSON: &[&str] = &["source"];
 const SCORE_JSON: &[&str] = &["metadata"];
-const RUN_JSON: &[&str] = &["configuration", "metadata", "error"];
-const RESULT_JSON: &[&str] = &[
+pub(super) const RUN_JSON: &[&str] = &["configuration", "metadata", "error"];
+pub(super) const RESULT_JSON: &[&str] = &[
     "actual_output",
     "error",
     "metadata",
@@ -104,7 +105,10 @@ pub struct RunQuery {
     limit: Option<String>,
     cursor: Option<String>,
     dataset_id: Option<String>,
+    dataset_version: Option<String>,
     status: Option<String>,
+    created_from: Option<String>,
+    created_to: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -133,16 +137,16 @@ pub struct ScoreQuery {
     created_to: Option<String>,
 }
 
-fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, UiError> {
+pub(super) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, UiError> {
     q.map(|Query(q)| q)
         .map_err(|e| UiError::BadRequest(format!("invalid query string: {}", e.body_text())))
 }
 
-fn nonempty(v: &Option<String>) -> Option<&str> {
+pub(super) fn nonempty(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
 }
 
-fn limit(v: &Option<String>) -> Result<usize, UiError> {
+pub(super) fn limit(v: &Option<String>) -> Result<usize, UiError> {
     match nonempty(v) {
         None => Ok(PAGE),
         Some(s) => s
@@ -154,7 +158,7 @@ fn limit(v: &Option<String>) -> Result<usize, UiError> {
 }
 
 /// The last key of a page, string or integer, as base64url JSON.
-fn encode_cursor(key: &Value) -> String {
+pub(super) fn encode_cursor(key: &Value) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!({ "k": key }).to_string())
 }
 
@@ -163,7 +167,7 @@ fn integer_key(key: &str) -> bool {
     key == "version"
 }
 
-fn decode_cursor(v: &Option<String>, integer: bool) -> Result<Option<String>, UiError> {
+pub(super) fn decode_cursor(v: &Option<String>, integer: bool) -> Result<Option<String>, UiError> {
     let Some(s) = nonempty(v) else {
         return Ok(None);
     };
@@ -224,7 +228,11 @@ fn decode_json(mut row: Row, cols: &[&str]) -> Result<Row, UiError> {
     Ok(row)
 }
 
-async fn select(state: &AppState, sql: &str, json_cols: &[&str]) -> Result<Vec<Row>, UiError> {
+pub(super) async fn select(
+    state: &AppState,
+    sql: &str,
+    json_cols: &[&str],
+) -> Result<Vec<Row>, UiError> {
     let batches = state.read.query(sql).await?;
     rows_capped(&batches, usize::MAX)
         .into_iter()
@@ -274,7 +282,7 @@ async fn one(state: &AppState, sql: String, json_cols: &[&str]) -> Result<Json<V
     }
 }
 
-async fn exists(state: &AppState, sql: String) -> Result<(), UiError> {
+pub(super) async fn exists(state: &AppState, sql: String) -> Result<(), UiError> {
     if state
         .read
         .query(&sql)
@@ -287,7 +295,7 @@ async fn exists(state: &AppState, sql: String) -> Result<(), UiError> {
     Ok(())
 }
 
-fn eq(col: &str, v: &str) -> Result<String, UiError> {
+pub(super) fn eq(col: &str, v: &str) -> Result<String, UiError> {
     Ok(format!("{col} = {}", sql_value(v)?))
 }
 
@@ -298,7 +306,7 @@ fn filter(conds: &mut Vec<String>, col: &str, v: &Option<String>) -> Result<(), 
     Ok(())
 }
 
-fn version_of(v: &str) -> Result<i64, UiError> {
+pub(super) fn version_of(v: &str) -> Result<i64, UiError> {
     v.parse()
         .map_err(|_| UiError::BadRequest("version must be an integer".into()))
 }
@@ -459,18 +467,7 @@ async fn list_scores(
     ] {
         filter(&mut conds, col, v)?;
     }
-    if let Some(v) = nonempty(&q.created_from) {
-        conds.push(format!(
-            "created_at >= {}",
-            sql_ts(parse_ts("created_from", v)?)
-        ));
-    }
-    if let Some(v) = nonempty(&q.created_to) {
-        conds.push(format!(
-            "created_at < {}",
-            sql_ts(parse_ts("created_to", v)?)
-        ));
-    }
+    created_range(&mut conds, &q.created_from, &q.created_to)?;
     let (rows, next) = page(
         &s,
         "scores",
@@ -498,7 +495,11 @@ async fn list_runs(State(s): State<AppState>, q: Result<Query<RunQuery>, QueryRe
     let mut conds = vec![];
     filter(&mut conds, "dataset_id", &q.dataset_id)?;
     filter(&mut conds, "status", &q.status)?;
-    let (rows, next) = page(
+    if let Some(v) = nonempty(&q.dataset_version) {
+        conds.push(format!("dataset_version = {}", version_of(v)?));
+    }
+    created_range(&mut conds, &q.created_from, &q.created_to)?;
+    let (mut rows, next) = page(
         &s,
         "experiment_runs",
         conds,
@@ -508,7 +509,52 @@ async fn list_runs(State(s): State<AppState>, q: Result<Query<RunQuery>, QueryRe
         RUN_JSON,
     )
     .await?;
+    if !rows.is_empty() {
+        let ids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get("run_id").and_then(Value::as_str))
+            .map(sql_value)
+            .collect::<Result<_, _>>()?;
+        let sql = format!(
+            "SELECT * FROM experiment_run_counts WHERE run_id IN ({})",
+            ids.join(", ")
+        );
+        let mut counts: std::collections::HashMap<String, Row> = select(&s, &sql, &[])
+            .await?
+            .into_iter()
+            .filter_map(|mut c| match c.remove("run_id") {
+                Some(Value::String(id)) => Some((id, c)),
+                _ => None,
+            })
+            .collect();
+        for r in &mut rows {
+            let id = r.get("run_id").and_then(Value::as_str).unwrap_or_default();
+            if let Some(c) = counts.remove(id) {
+                r.insert("counts".into(), Value::Object(c));
+            }
+        }
+    }
     Ok(body(rows, next))
+}
+
+fn created_range(
+    conds: &mut Vec<String>,
+    from: &Option<String>,
+    to: &Option<String>,
+) -> Result<(), UiError> {
+    if let Some(v) = nonempty(from) {
+        conds.push(format!(
+            "created_at >= {}",
+            sql_ts(parse_ts("created_from", v)?)
+        ));
+    }
+    if let Some(v) = nonempty(to) {
+        conds.push(format!(
+            "created_at < {}",
+            sql_ts(parse_ts("created_to", v)?)
+        ));
+    }
+    Ok(())
 }
 
 async fn get_run(State(s): State<AppState>, Path(id): Path<String>) -> Res {

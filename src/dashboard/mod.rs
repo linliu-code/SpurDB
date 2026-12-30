@@ -10,6 +10,7 @@ pub mod config;
 pub mod cost;
 pub mod errors;
 pub mod evals;
+pub mod experiments;
 pub mod json;
 pub mod params;
 pub mod sql;
