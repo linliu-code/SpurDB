@@ -384,7 +384,7 @@ impl EvalStore {
     /// Item and version writes need the dataset to exist and be active. Checked on every
     /// attempt, but not in the same commit: an archive that lands between this read and the
     /// write's commit does not stop that one write.
-    async fn active_dataset(&self, dataset_id: &str) -> Result<(), EvalError> {
+    pub(super) async fn active_dataset(&self, dataset_id: &str) -> Result<(), EvalError> {
         let table = self.load_table(&self.datasets).await?;
         let rows = rows::scan(
             &table,

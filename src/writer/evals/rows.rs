@@ -122,15 +122,37 @@ pub(crate) async fn scan(
     columns: &[Column],
     key: Option<(&str, &str)>,
 ) -> Result<Vec<Row>, EvalError> {
+    match key {
+        Some((name, value)) => scan_in(table, columns, Some((name, &[value]))).await,
+        None => scan_in(table, columns, None).await,
+    }
+}
+
+/// Like `scan`, keeping the rows whose `key` column holds any of the values.
+pub(crate) async fn scan_in(
+    table: &Table,
+    columns: &[Column],
+    key: Option<(&str, &[&str])>,
+) -> Result<Vec<Row>, EvalError> {
     use futures::TryStreamExt;
     let read = |e: iceberg::Error| EvalError::Busy(format!("read {}: {e}", table.identifier()));
     let mut scan = table.scan();
-    if let Some((name, value)) = key {
-        scan = scan.with_filter(Reference::new(name).equal_to(Datum::string(value)));
+    if let Some((name, values)) = key {
+        let column = Reference::new(name);
+        scan = scan.with_filter(match values {
+            [one] => column.equal_to(Datum::string(*one)),
+            many => column.is_in(many.iter().map(|v| Datum::string(*v))),
+        });
     }
     let mut batches = scan.build().map_err(read)?.to_arrow().await.map_err(read)?;
     let key = match key {
-        Some((name, value)) => Some((index(columns, name)?, Cell::Str(Some(value.to_string())))),
+        Some((name, values)) => Some((
+            index(columns, name)?,
+            values
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<&str>>(),
+        )),
         None => None,
     };
     let mut out = Vec::new();
@@ -179,7 +201,9 @@ pub(crate) async fn scan(
                 })
                 .collect();
             // The scan filter may only prune files; rows are filtered here.
-            if key.as_ref().is_none_or(|(at, want)| &row[*at] == want) {
+            if key.as_ref().is_none_or(
+                |(at, want)| matches!(&row[*at], Cell::Str(Some(v)) if want.contains(v.as_str())),
+            ) {
                 out.push(row);
             }
         }

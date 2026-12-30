@@ -45,6 +45,13 @@ pub(crate) enum EvalError {
     TooLarge(String),
     /// The table format has no eval tables (Parquet mode).
     Unsupported(String),
+    /// A finalize found members without a final result; nothing was written.
+    Unfinished {
+        missing: Vec<String>,
+        unfinished: Vec<String>,
+        missing_count: usize,
+        unfinished_count: usize,
+    },
 }
 
 /// Every client-written field; a PATCH replaces all of them.
@@ -164,7 +171,7 @@ impl Content {
         let subject_type = one_of(
             "subject_type",
             req_str(obj, "subject_type")?,
-            &["TRACE", "SPAN"],
+            &["TRACE", "SPAN", "EXPERIMENT_RESULT", "EXPERIMENT_RUN"],
         )?;
         let subject_id = req_str(obj, "subject_id")?;
         let trace_id = match (subject_type.as_str(), opt_str(obj, "trace_id")?) {
@@ -174,7 +181,9 @@ impl Content {
                 return Err(invalid("`trace_id` must equal `subject_id` for a TRACE"))
             }
             (_, Some(t)) if !t.is_empty() => Some(t),
-            _ => return Err(invalid("`trace_id` is required for a SPAN")),
+            ("EXPERIMENT_RESULT" | "EXPERIMENT_RUN", None) => None,
+            ("SPAN", _) => return Err(invalid("`trace_id` is required for a SPAN")),
+            _ => return Err(invalid("`trace_id` must not be empty")),
         };
         Ok(Self {
             name: req_str(obj, "name")?,
@@ -263,12 +272,14 @@ pub(crate) struct EvalStore {
     pub(super) datasets: TableIdent,
     pub(super) items: TableIdent,
     pub(super) versions: TableIdent,
+    pub(super) experiments: TableIdent,
     /// One per table: serialises this process's commits to it, so it does not spend its
     /// retries conflicting with itself.
     lock: tokio::sync::Mutex<()>,
     pub(super) datasets_lock: tokio::sync::Mutex<()>,
     pub(super) items_lock: tokio::sync::Mutex<()>,
     pub(super) versions_lock: tokio::sync::Mutex<()>,
+    pub(super) experiments_lock: tokio::sync::Mutex<()>,
     pub(super) clock: Clock,
     /// The tables that opened at start; a write to another one gets `503`.
     available: Vec<&'static str>,
@@ -292,10 +303,12 @@ impl EvalStore {
             datasets: ident(evals::DATASETS),
             items: ident(evals::DATASET_ITEMS),
             versions: ident(evals::DATASET_VERSIONS),
+            experiments: ident(evals::EXPERIMENTS),
             lock: tokio::sync::Mutex::new(()),
             datasets_lock: tokio::sync::Mutex::new(()),
             items_lock: tokio::sync::Mutex::new(()),
             versions_lock: tokio::sync::Mutex::new(()),
+            experiments_lock: tokio::sync::Mutex::new(()),
             clock: Arc::new(system_clock),
             available: evals::EVAL_TABLES.iter().map(|(t, _)| *t).collect(),
             #[cfg(test)]
@@ -673,7 +686,7 @@ pub(crate) fn uuid7() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::writer::evals::table::tests::{scratch, sql_config};
     use serde_json::json;
@@ -799,10 +812,20 @@ mod tests {
     /// Commits the first append but reports a timeout, and serves the pre-commit table to
     /// the next load, as a lagging catalog would.
     #[derive(Debug)]
-    struct LandsLate {
+    pub(in crate::writer::evals) struct LandsLate {
         inner: Arc<dyn Catalog>,
         stale: std::sync::Mutex<Option<Table>>,
         failed: std::sync::atomic::AtomicBool,
+    }
+
+    impl LandsLate {
+        pub(in crate::writer::evals) fn new(inner: Arc<dyn Catalog>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                stale: std::sync::Mutex::new(None),
+                failed: false.into(),
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -893,14 +916,7 @@ mod tests {
         let inner = crate::common::catalog::catalog_from_config(&f.cfg)
             .await
             .unwrap();
-        let late = EvalStore::new(
-            Arc::new(LandsLate {
-                inner,
-                stale: std::sync::Mutex::new(None),
-                failed: false.into(),
-            }),
-            f.a.scores.namespace().clone(),
-        );
+        let late = EvalStore::new(LandsLate::new(inner), f.a.scores.namespace().clone());
         let got = late.create(vec![(Some("x".into()), score(0.1))]).await;
         assert!(matches!(&got, Ok(ids) if ids == &["x"]), "{got:?}");
         let rows = f.rows().await;

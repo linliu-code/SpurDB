@@ -107,9 +107,9 @@ Tests enforce these. Changing one is a design change, not a refactor.
   rows, or replay stops being idempotent. This is why metadata map keys are
   sorted.
 - One record key per table. Every trace row is keyed `trace_id:span_id`,
-  in one `traces` table containing all span columns. Eval records (scores
-  and datasets) live in their own tables, each with one key; see
-  `docs/storage-and-data-models.md#eval-tables`.
+  in one `traces` table containing all span columns. Eval records (scores,
+  datasets and experiments) live in their own tables, each with one key per
+  row kind; see `docs/storage-and-data-models.md#eval-tables`.
 - Newest version wins, for traces (scores resolve by row kind and revision,
   never by clock; see `docs/storage-and-data-models.md#scores`). Precombine
   keeps the row with the greatest `written_at`, never the first or last one

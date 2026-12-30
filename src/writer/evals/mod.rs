@@ -5,6 +5,7 @@
 
 pub mod cas;
 pub mod datasets;
+pub mod experiments;
 pub mod routes;
 pub mod rows;
 pub mod scores;

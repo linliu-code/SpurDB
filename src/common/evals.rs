@@ -12,14 +12,16 @@ pub const SCORES: &str = "scores";
 pub const DATASETS: &str = "datasets";
 pub const DATASET_ITEMS: &str = "dataset_items";
 pub const DATASET_VERSIONS: &str = "dataset_versions";
+pub const EXPERIMENTS: &str = "experiments";
 
 /// Every eval table, a referencing table before the one it references: the reader loads
 /// them in this order, so an eval row it sees never points at an eval row it cannot see.
 pub const EVAL_TABLES: &[(&str, Columns)] = &[
+    (SCORES, scores_columns),
+    (EXPERIMENTS, experiments_columns),
     (DATASET_VERSIONS, dataset_versions_columns),
     (DATASET_ITEMS, dataset_items_columns),
     (DATASETS, datasets_columns),
-    (SCORES, scores_columns),
 ];
 
 /// The SQL relations over the eval tables, in the order a client lists them.
@@ -130,6 +132,38 @@ pub fn dataset_versions_columns() -> &'static [Column] {
         ("description", Str, false),
         ("source", Str, false),
         ("written_at", Timestamptz, true),
+    ]
+}
+
+/// Run rows and result rows in one table, so a result write and a run's finalize commit
+/// against the same snapshot (docs/storage-and-data-models.md#eval-tables).
+pub fn experiments_columns() -> &'static [Column] {
+    use ColumnType::*;
+    &[
+        ("row_kind", Str, true),
+        ("run_id", Str, true),
+        ("result_id", Str, false),
+        ("revision", I64, true),
+        ("content_hash", Str, true),
+        ("written_at", Timestamptz, true),
+        ("name", Str, false),
+        ("description", Str, false),
+        ("dataset_id", Str, false),
+        ("dataset_version", I64, false),
+        ("configuration", Str, false),
+        ("item_id", Str, false),
+        ("item_revision", I64, false),
+        ("item_revision_id", Str, false),
+        ("attempt", I64, false),
+        ("status", Str, true),
+        ("actual_output", Str, false),
+        ("error", Str, false),
+        ("skip_reason", Str, false),
+        ("trace_id", Str, false),
+        ("span_id", Str, false),
+        ("started_at", Timestamptz, false),
+        ("finished_at", Timestamptz, false),
+        ("metadata", Str, false),
     ]
 }
 

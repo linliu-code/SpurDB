@@ -5,6 +5,7 @@
 
 use crate::writer::endpoint::{read_capped, WriteError};
 use crate::writer::evals::datasets;
+use crate::writer::evals::experiments;
 use crate::writer::evals::scores::{self, EvalError, EvalStore};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -36,6 +37,12 @@ pub(crate) fn router(state: EvalState) -> Router {
             patch(update_item).delete(delete_item),
         )
         .route("/api/v1/datasets/{dataset_id}/versions", post(publish))
+        .route("/api/v1/experiments/runs", post(create_run))
+        .route("/api/v1/experiments/runs/{run_id}", patch(update_run))
+        .route(
+            "/api/v1/experiments/runs/{run_id}/results",
+            post(write_results),
+        )
         .with_state(state)
 }
 
@@ -52,6 +59,21 @@ impl IntoResponse for EvalError {
             } => (
                 StatusCode::CONFLICT,
                 json!({ "error": message, "current_revision": current_revision }),
+            ),
+            EvalError::Unfinished {
+                missing,
+                unfinished,
+                missing_count,
+                unfinished_count,
+            } => (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "run has unfinished examples",
+                    "missing": missing,
+                    "unfinished": unfinished,
+                    "missing_count": missing_count,
+                    "unfinished_count": unfinished_count,
+                }),
             ),
             EvalError::Busy(m) => {
                 tracing::warn!(error = %m, "eval write not committed");
@@ -324,6 +346,63 @@ async fn publish(
         step!(owned(async move { store.publish(&id, description, source).await }).await);
     Json(json!({ "dataset_id": response_id, "version": version, "created": created }))
         .into_response()
+}
+
+async fn create_run(State(state): State<EvalState>, body: Body) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let (id, content) = step!(experiments::parse_run_create(&body));
+    let (id, revision) = step!(owned(async move { store.create_run(id, content).await }).await);
+    Json(json!({ "run_id": id, "revision": revision })).into_response()
+}
+
+async fn update_run(
+    State(state): State<EvalState>,
+    Path(run_id): Path<String>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let id = step!(datasets::id("run_id", &run_id));
+    let update = step!(experiments::parse_run_update(&body));
+    let response_id = id.clone();
+    let revision = step!(owned(async move { store.update_run(&id, update).await }).await);
+    Json(json!({ "run_id": response_id, "revision": revision })).into_response()
+}
+
+async fn write_results(
+    State(state): State<EvalState>,
+    Path(run_id): Path<String>,
+    body: Body,
+) -> Response {
+    let store = step!(store(&state));
+    let body = step!(json_body(body).await);
+    let id = step!(datasets::id("run_id", &run_id));
+    let entries = match body.get("results").and_then(Value::as_array) {
+        Some(r) if !r.is_empty() && r.len() <= experiments::MAX_RESULTS => r,
+        _ => {
+            return EvalError::Invalid(format!(
+                "body must be {{\"results\": [...]}} with 1-{} results",
+                experiments::MAX_RESULTS
+            ))
+            .into_response()
+        }
+    };
+    let mut batch = Vec::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        batch.push(step!(experiments::parse_result(e).map_err(|e| match e {
+            EvalError::Invalid(m) => EvalError::Invalid(format!("results[{i}]: {m}")),
+            other => other,
+        })));
+    }
+    let written = step!(owned(async move { store.write_results(&id, batch).await }).await);
+    let results: Vec<Value> = written
+        .into_iter()
+        .map(|(result_id, item_id, attempt, revision)| {
+            json!({ "result_id": result_id, "item_id": item_id, "attempt": attempt, "revision": revision })
+        })
+        .collect();
+    Json(json!({ "results": results })).into_response()
 }
 
 #[cfg(test)]
@@ -652,5 +731,64 @@ mod tests {
         assert_eq!(s, 200);
         let (s, _, _) = call(r, "POST", "/api/v1/datasets/d/versions", Body::empty()).await;
         assert_eq!(s, 409, "archived");
+    }
+
+    #[tokio::test]
+    async fn an_experiment_over_http_finalizes_only_when_every_example_is_final() {
+        let a = app("routes-experiments").await;
+        let r = &a.router;
+        call(
+            r,
+            "POST",
+            "/api/v1/datasets",
+            body(json!({"dataset_id": "d", "name": "qa"})),
+        )
+        .await;
+        let items = json!({"items": [{"item_id": "a", "input": 1}, {"item_id": "b", "input": 2}]});
+        call(r, "POST", "/api/v1/datasets/d/items", body(items)).await;
+        call(r, "POST", "/api/v1/datasets/d/versions", Body::empty()).await;
+        let run = json!({"run_id": "r", "name": "v3", "dataset_id": "d", "dataset_version": 1, "status": "RUNNING"});
+        let (s, b, _) = call(r, "POST", "/api/v1/experiments/runs", body(run)).await;
+        assert_eq!((s, b), (200, json!({"run_id": "r", "revision": 1})));
+        let results = json!({"results": [{"item_id": "a", "attempt": 1, "status": "SUCCEEDED", "actual_output": "x"}]});
+        let (s, b, _) = call(
+            r,
+            "POST",
+            "/api/v1/experiments/runs/r/results",
+            body(results),
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(b["results"][0]["revision"], 1);
+        let fin = json!({"if_revision": 1, "name": "v3", "status": "COMPLETED"});
+        let (s, b, _) = call(r, "PATCH", "/api/v1/experiments/runs/r", body(fin.clone())).await;
+        assert_eq!(s, 409, "{b}");
+        assert_eq!(
+            (b["missing"].clone(), b["missing_count"].clone()),
+            (json!(["b"]), json!(1))
+        );
+        let bad = json!({"results": [{"item_id": "zz", "attempt": 1, "status": "RUNNING"}]});
+        let (s, b, _) = call(r, "POST", "/api/v1/experiments/runs/r/results", body(bad)).await;
+        assert_eq!(s, 400, "{b}");
+        let skip = json!({"results": [{"item_id": "b", "attempt": 1, "status": "SKIPPED", "skip_reason": "n/a"}]});
+        assert_eq!(
+            call(r, "POST", "/api/v1/experiments/runs/r/results", body(skip))
+                .await
+                .0,
+            200
+        );
+        let (s, b, _) = call(r, "PATCH", "/api/v1/experiments/runs/r", body(fin)).await;
+        assert_eq!((s, b), (200, json!({"run_id": "r", "revision": 2})));
+        let (s, _, _) = call(
+            r,
+            "POST",
+            "/api/v1/experiments/runs/nope/results",
+            body(json!({"results": []})),
+        )
+        .await;
+        assert_eq!(
+            s, 400,
+            "an empty batch is invalid before the run is looked up"
+        );
     }
 }
