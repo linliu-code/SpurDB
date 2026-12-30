@@ -229,8 +229,8 @@ fn ctes(runs: &[String], r: &Rules) -> Result<String, UiError> {
 
 const IN_WINDOW: &str = "start_time >= (SELECT lo FROM win) AND start_time <= (SELECT hi FROM win)";
 
-/// Spans of the selected traces: a time-bounded scan, plus an unbounded one only for the
-/// ids the window missed, since result and trace times are client values.
+/// Spans of the selected traces: a time-bounded scan, plus an unbounded one for ids with no span
+/// in the window. A trace with spans on both sides of the window keeps only its inside spans.
 fn trace_source(missing: &[String]) -> Result<String, UiError> {
     let mut tl = format!("tl AS (SELECT * FROM traces_latest WHERE {IN_WINDOW}");
     if !missing.is_empty() {
@@ -774,7 +774,9 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
         "changed_output",
     ]
     .iter()
-    .any(|f| single(&pairs, f).ok().flatten().is_some());
+    .try_fold(false, |any, f| {
+        Ok::<_, UiError>(any || single(&pairs, f)?.is_some())
+    })?;
     if filtered && c.candidates.len() != 1 {
         return Err(UiError::BadRequest(
             "example filters compare one candidate with the baseline".into(),
@@ -809,10 +811,12 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
     if single(&pairs, "changed_output")? == Some("true") {
         conds.push("b.actual_output IS DISTINCT FROM c.actual_output".into());
     }
-    let group_filters: Vec<(&str, &str)> = ["improved", "regressed", "missing"]
-        .iter()
-        .filter_map(|f| single(&pairs, f).ok().flatten().map(|v| (*f, v)))
-        .collect();
+    let mut group_filters: Vec<(&str, &str)> = Vec::new();
+    for f in ["improved", "regressed", "missing"] {
+        if let Some(v) = single(&pairs, f)? {
+            group_filters.push((f, v));
+        }
+    }
     if group_filters.len() > 1 {
         return Err(UiError::BadRequest(
             "use one of improved, regressed and missing at a time".into(),

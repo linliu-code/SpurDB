@@ -25,6 +25,8 @@ export default defineConfig({
   }, {
     // e2e/experiments.spec.ts: spurdb start-server, seeded through the writer's eval and OTLP APIs.
     command: "bash e2e/experiments-stack.sh",
+    // The default SIGKILL skips the script's trap, which removes its storage.
+    gracefulShutdown: { signal: "SIGTERM", timeout: 10_000 },
     wait: { stdout: /spurdb-experiments e2e: .* seeded/ },
     timeout: Number(process.env.SPURDB_E2E_BOOT_MS ?? 900_000),
     reuseExistingServer: false,

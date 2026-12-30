@@ -22,6 +22,32 @@ export function useLoad<T>(key: string, load: () => Promise<T>) {
   return state;
 }
 
+/** Pages after the first, kept only while `key` (everything the pages read) is unchanged. */
+export function useMore<R>(key: string) {
+  const [state, setState] = useState<{ key: string; rows: R[]; next: string | null } | null>(null);
+  const [error, setError] = useState<{ key: string; message: string } | null>(null);
+  const live = useRef(key);
+  live.current = key;
+  const busy = useRef(false);
+  const extra = state?.key === key ? state : null;
+  const more = async (load: () => Promise<{ rows: R[]; next_cursor: string | null }>) => {
+    if (busy.current) return;
+    busy.current = true;
+    const k = key;
+    try {
+      const p = await load();
+      if (live.current !== k) return;
+      setError(null);
+      setState((st) => ({ key: k, rows: [...(st?.key === k ? st.rows : []), ...p.rows], next: p.next_cursor }));
+    } catch (e) {
+      if (live.current === k) setError({ key: k, message: (e as Error).message });
+    } finally {
+      busy.current = false;
+    }
+  };
+  return { extra, error: error?.key === key ? error.message : null, more };
+}
+
 export function StatusBadge({ status }: { status: ResultStatus | string }) {
   return (
     <span className={`${s.badge} ${s[status] ?? ""}`} data-status={status}>

@@ -301,12 +301,25 @@ The query service serves reads on the UI listener (`SPURDB_DASHBOARD_HOST`, `808
 | `GET /api/v1/datasets/{dataset_id}/versions/{version}/items` | `dataset_version_items` | `item_id` | |
 | `GET /api/v1/scores` | `scores` | `score_id` | `subject_type`, `subject_id`, `trace_id`, `name`, `value_type`, `source`, `evaluator_name`, `evaluator_version`, `created_from`, `created_to` |
 | `GET /api/v1/scores/{score_id}` | `scores` | | |
-| `GET /api/v1/experiments/runs` | `experiment_runs` | `run_id` | `dataset_id`, `status` |
+| `GET /api/v1/experiments/runs` | `experiment_runs`, each row with its `counts` | `run_id` | `dataset_id`, `dataset_version`, `status`, `created_from`, `created_to` |
 | `GET /api/v1/experiments/runs/{run_id}` | `experiment_runs`, with `experiment_run_counts` under `counts` | | |
 | `GET /api/v1/experiments/runs/{run_id}/results` | `experiment_results` | `result_id` | `status`, `item_id` |
 | `GET /api/v1/experiments/runs/{run_id}/results/{result_id}` | `experiment_results` | | |
 
 A list returns `{"rows": [...], "next_cursor": "..."}`, at most `limit` rows (1 to 50, default 50) in page-key order. Pass `next_cursor` back as `cursor` for the next page; it is `null` on the last page. The cursor holds the last page key, so items added or deleted between pages never shift another item across a page boundary. `created_from` and `created_to` are RFC 3339 times, compared to `created_at` as `[from, to)`. A single-record GET, or a list under a dataset, version or run that does not exist, returns `404`; a deleted item or score is not found. An unknown query parameter returns `400`.
+
+Three GETs aggregate instead of listing rows. They share one selection, the one `experiment_run_counts` uses: each member's highest attempt (never a lower attempt that scored better), the current scores on that result, and one value per example and score group. A score group is a score `name`, `value_type`, `source`, `evaluator_name` and `evaluator_version`; its `group_id` is what the parameters below name.
+
+| Route | Returns | Parameters |
+|---|---|---|
+| `GET /api/v1/experiments/runs/{run_id}/summary` | `counts`, per-group aggregates with `scored`, `missing` and `conflicting`, and latency and cost `metrics` | `multi` |
+| `GET /api/v1/experiments/compare` | each run's summary and, per candidate, paired deltas over examples resolved in both runs, with `n_paired` | `baseline`, `candidate` (repeatable), `multi`, `direction` |
+| `GET /api/v1/experiments/compare/examples` | one row per example of the baseline's dataset version, with each run's selected result and group values; a baseline alone lists its own examples | as compare, plus `limit`, `cursor` and, with one candidate, `status_change`, `improved`, `regressed`, `missing`, `changed_output` |
+
+- `multi=<group_id>:<policy>` decides an example with more than one judgment in a group. The default, `exclude`, leaves it out and counts it as `conflicting`; numeric groups also take `mean`, `median`, `min` and `max`, boolean groups `any` and `all`. Values are never averaged without it.
+- `direction=<group_id>:higher|lower` turns deltas into `improved`, `regressed` and `unchanged` counts; without one they stay `null`.
+- Runs on different dataset versions are not compared: compare answers `422` naming each run's version.
+- `metrics` holds `task_duration` (`finished_at - started_at`), `application_latency`, `evaluator_duration`, `application_cost` and `evaluator_cost`, each with its source and the number of values it covers; a value that cannot be computed is `null`, never `0`. Application latency is the result's `span_id`, or its trace's extent without one. A score whose `trace_id` differs from its result's is read as the evaluator's trace, which is where evaluator duration and cost come from. Cost is provided cost plus model prices, as on `/api/dashboard`. Trace values read spans from one day before the run's earliest result or score time to one day after its latest; a trace with no span in that window is read in full, but one with spans on both sides keeps only those inside.
 
 Columns stored as JSON text (`metadata`, `input`, `expected_output`, `input_schema`, `expected_output_schema`, a version's `source`, and `configuration`, `actual_output` and `error`) are returned as JSON. A stored null leaves the key out, so an omitted `expected_output` has no key while JSON `null` is `"expected_output": null`. Values are never truncated, up to the writer's 8 MiB request limit. In Parquet mode every eval GET answers `501`, as the writer does.
 

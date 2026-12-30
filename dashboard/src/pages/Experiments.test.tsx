@@ -15,6 +15,7 @@ afterEach(() => {
 
 const ACC = fx.baseSummary.groups[0]!.group_id;
 const TONE = fx.baseSummary.groups[2]!.group_id;
+const EXACT = fx.baseSummary.groups[1]!.group_id;
 
 function api(over: (c: Call) => { status?: number; body?: unknown } | undefined = () => undefined) {
   return mockFetch((c) => {
@@ -241,5 +242,65 @@ describe("compare", () => {
     fireEvent.click(within(within(ex).getByText("q1").closest("tr")!).getByRole("button", { name: "candidate result" }));
     const drawer = await screen.findByRole("dialog", { name: "result q1" });
     expect(within(drawer).getByText("close but verbose")).toBeInTheDocument();
+  });
+});
+
+describe("review fixes", () => {
+  const url = "/experiments/compare?baseline=baseline&candidate=candidate";
+  const paged = (c: Call) =>
+    c.url.pathname === "/api/v1/experiments/compare/examples" && !c.url.searchParams.get("cursor") && !c.url.searchParams.get("status_change")
+      ? { body: { ...fx.examples, next_cursor: "page2" } }
+      : c.url.searchParams.get("cursor")
+        ? { body: { rows: [{ ...fx.examples.rows[0]!, item_id: "zz-stale" }], next_cursor: null } }
+        : undefined;
+  function gateCursor() {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (i: RequestInfo | URL, init?: RequestInit) => {
+      if (String(i).includes("cursor=")) await gate;
+      return inner(i, init);
+    });
+    return open;
+  }
+
+  it("lets a boolean group choose which value is better, defaulting to true", async () => {
+    const cs = api();
+    renderAt(url);
+    await screen.findByRole("table", { name: "paired deltas" });
+    const pick = screen.getByLabelText("direction exact") as HTMLSelectElement;
+    expect(pick.selectedOptions[0]!.textContent).toBe("true is better");
+    fireEvent.change(pick, { target: { value: "lower" } });
+    await vi.waitFor(() =>
+      expect(calls(cs, "/api/v1/experiments/compare").at(-1)!.url.searchParams.get("direction")).toBe(`${EXACT}:lower`),
+    );
+  });
+
+  it("drops a load-more page that arrives after the filter changed", async () => {
+    api(paged);
+    const open = gateCursor();
+    renderAt(url);
+    await screen.findByRole("table", { name: "examples" });
+    fireEvent.click(screen.getByRole("button", { name: "load more" }));
+    fireEvent.change(screen.getByLabelText("status change"), { target: { value: "succeeded_to_failed" } });
+    await vi.waitFor(() => expect(within(screen.getByRole("table", { name: "examples" })).queryByText("q5")).toBeNull());
+    open();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(within(screen.getByRole("table", { name: "examples" })).queryByText("zz-stale")).toBeNull();
+  });
+
+  it("shows a failed load-more page as an error", async () => {
+    api((c) => (c.url.searchParams.get("cursor") ? { status: 500, body: { error: "boom" } } : paged(c)));
+    renderAt(url);
+    await screen.findByRole("table", { name: "examples" });
+    fireEvent.click(screen.getByRole("button", { name: "load more" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("boom");
+  });
+
+  it("sends example filters only with one candidate", async () => {
+    const cs = api();
+    renderAt("/experiments/compare?baseline=baseline&candidate=candidate&candidate=c2&status_change=succeeded_to_failed");
+    await screen.findByRole("table", { name: "examples" });
+    expect(calls(cs, "/api/v1/experiments/compare/examples").at(-1)!.url.searchParams.get("status_change")).toBeNull();
   });
 });

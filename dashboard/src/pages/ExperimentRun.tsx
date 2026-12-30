@@ -4,7 +4,7 @@
 import { Fragment, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { compareExamples, getRun, listResults, runSummary, type ExampleRow, type ResultRow } from "../api";
-import { COUNT_HEADERS, CountCells, GroupsTable, MetricsTable, StatusBadge, scoreValue, useLoad } from "../components/experiments";
+import { COUNT_HEADERS, CountCells, GroupsTable, MetricsTable, StatusBadge, scoreValue, useLoad, useMore } from "../components/experiments";
 import e from "../components/Experiments.module.css";
 import { ResultDrawer } from "../components/ResultDrawer";
 import { useTraceParam } from "./experimentTrace";
@@ -44,21 +44,15 @@ export function ExperimentRun() {
   const [params, setParams] = useSearchParams();
   const run = useLoad(runId, () => getRun(runId));
   const summary = useLoad(runId, () => runSummary(runId));
-  const [extra, setExtra] = useState<{ rows: ExampleRow[]; next: string | null } | null>(null);
-  const first = useLoad(runId, () => {
-    setExtra(null);
-    return compareExamples(runId, []);
-  });
+  const first = useLoad(runId, () => compareExamples(runId, []));
+  const pages = useMore<ExampleRow>(runId);
+  const extra = pages.extra;
   const [open, setOpen] = useState<Set<string>>(new Set());
   const trace = useTraceParam();
   const peek = params.get("peek");
   const rows = [...(first.data?.rows ?? []), ...(extra?.rows ?? [])];
   const next = extra ? extra.next : (first.data?.next_cursor ?? null);
-  const more = async () => {
-    if (!next) return;
-    const p = await compareExamples(runId, [], { cursor: next });
-    setExtra({ rows: [...(extra?.rows ?? []), ...p.rows], next: p.next_cursor });
-  };
+  const more = () => next && pages.more(() => compareExamples(runId, [], { cursor: next }));
   const setPeek = (v: string | null) =>
     setParams((p) => {
       const n = new URLSearchParams(p);
@@ -180,6 +174,11 @@ export function ExperimentRun() {
             })}
           </tbody>
         </table>
+      )}
+      {pages.error && (
+        <div role="alert" className={s.error}>
+          {pages.error}
+        </div>
       )}
       {next && (
         <button type="button" className={s.more} onClick={more}>

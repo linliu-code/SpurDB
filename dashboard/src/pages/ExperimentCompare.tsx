@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { compareExamples, compareRuns, type ExampleRow, type Group, type PairedGroup } from "../api";
-import { evaluator, groupValue, keyed, MetricsTable, policies, scoreValue, StatusBadge, useLoad } from "../components/experiments";
+import { evaluator, groupValue, keyed, MetricsTable, policies, scoreValue, StatusBadge, useLoad, useMore } from "../components/experiments";
 import e from "../components/Experiments.module.css";
 import { ResultDrawer } from "../components/ResultDrawer";
 import { useTraceParam } from "./experimentTrace";
@@ -33,6 +33,7 @@ export function ExperimentCompare() {
   const multi = params.getAll("multi");
   const direction = params.getAll("direction");
   const rules = { multi, direction };
+  const oneCandidate = candidates.length === 1;
   const filters = {
     status_change: params.get("status_change") ?? undefined,
     changed_output: params.get("changed_output") === "true",
@@ -40,11 +41,12 @@ export function ExperimentCompare() {
   };
   const runsKey = JSON.stringify([baseline, candidates, multi, direction]);
   const cmp = useLoad(runsKey, () => compareRuns(baseline, candidates, rules));
-  const [extra, setExtra] = useState<{ rows: ExampleRow[]; next: string | null } | null>(null);
-  const ex = useLoad(JSON.stringify([runsKey, filters]), () => {
-    setExtra(null);
-    return compareExamples(baseline, candidates, { ...rules, ...filters });
-  });
+  // The server refuses example filters with more than one candidate, and their controls are disabled then.
+  const sent = oneCandidate ? filters : {};
+  const exKey = JSON.stringify([runsKey, sent]);
+  const ex = useLoad(exKey, () => compareExamples(baseline, candidates, { ...rules, ...sent }));
+  const pages = useMore<ExampleRow>(exKey);
+  const extra = pages.extra;
   const [peek, setPeek] = useState<{ run: string; item: string; result?: string } | null>(null);
   const trace = useTraceParam();
 
@@ -72,7 +74,7 @@ export function ExperimentCompare() {
   useEffect(() => {
     if (!groups.length || direction.length) return;
     const stored = groups.flatMap((g) => {
-      const d = g.value_type === "NUMERIC" ? localStorage.getItem(DIRECTION_KEY + g.group_id) : null;
+      const d = g.value_type !== "CATEGORICAL" ? localStorage.getItem(DIRECTION_KEY + g.group_id) : null;
       return d ? [`${g.group_id}:${d}`] : [];
     });
     if (stored.length) update({ direction: stored });
@@ -93,12 +95,7 @@ export function ExperimentCompare() {
   const runIds = [baseline, ...candidates];
   const rows = [...(ex.data?.rows ?? []), ...(extra?.rows ?? [])];
   const next = extra ? extra.next : (ex.data?.next_cursor ?? null);
-  const more = async () => {
-    if (!next) return;
-    const p = await compareExamples(baseline, candidates, { ...rules, ...filters, cursor: next });
-    setExtra({ rows: [...(extra?.rows ?? []), ...p.rows], next: p.next_cursor });
-  };
-  const oneCandidate = candidates.length === 1;
+  const more = () => next && pages.more(() => compareExamples(baseline, candidates, { ...rules, ...sent, cursor: next }));
 
   return (
     <div className={s.page}>
@@ -166,6 +163,16 @@ export function ExperimentCompare() {
                     </select>
                   </td>
                   <td>
+                    {g.value_type === "BOOLEAN" && (
+                      <select
+                        aria-label={`direction ${label(g)}`}
+                        value={dirs.get(g.group_id) === "lower" ? "lower" : ""}
+                        onChange={(ev) => chooseDirection(g, ev.target.value)}
+                      >
+                        <option value="">true is better</option>
+                        <option value="lower">false is better</option>
+                      </select>
+                    )}
                     {g.value_type === "NUMERIC" && (
                       <select
                         aria-label={`direction ${label(g)}`}
@@ -320,6 +327,11 @@ export function ExperimentCompare() {
         </table>
       )}
       {ex.data && !rows.length && <div className={s.muted}>No examples match.</div>}
+      {pages.error && (
+        <div role="alert" className={s.error}>
+          {pages.error}
+        </div>
+      )}
       {next && (
         <button type="button" className={s.more} onClick={more}>
           load more

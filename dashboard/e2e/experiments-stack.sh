@@ -35,11 +35,13 @@ for h in "${health[@]}"; do
   done
 done
 SPURDB_URL="http://$writer" SEED_OUT="$dir" bash "$here/seed-experiments.sh" >&2
-# Scores are written last; both runs' accuracy counts mean every write is readable.
+# Scores are written last; both runs' accuracy counts mean every eval write is readable. Traces
+# are another table, so the task and evaluator traces the spec opens are checked too.
+traced() { curl -sf "http://$dash/api/traces/$(printf '%032x' "$1")" >/dev/null; }
 scored() { curl -sf "http://$dash/api/v1/experiments/runs/$1/summary" |
   jq -e --argjson n "$2" '.groups[] | select(.name == "accuracy") | .scored == $n' >/dev/null; }
 for ((i = 0; ; i++)); do
-  scored baseline 3 && scored candidate 2 && break
+  scored baseline 3 && scored candidate 2 && traced 1 && traced 2 && traced 9 && break
   ((i < 300)) || fail "seed not visible on the dashboard"
   sleep 0.2
 done

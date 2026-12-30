@@ -779,6 +779,8 @@ async fn summary_compare_and_list_follow_the_selection_rules() {
         items(get_ok(&db, &ex("&status_change=succeeded_to_failed")).await),
         ["c"]
     );
+    let twice = ex(&format!("&improved={0}&improved={0}", enc(&id3)));
+    assert_eq!(db.get(&twice).await.0, 400, "a repeated filter is refused");
     let mut paged = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..10 {
