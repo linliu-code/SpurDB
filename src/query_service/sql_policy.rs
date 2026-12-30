@@ -180,6 +180,60 @@ fn dataset_queries() -> [(&'static str, Query); 5] {
     ]
 }
 
+/// Experiment relations (design §5). Results take `input`/`expected_output`
+/// from the item revision the run pinned; counts judge each member by its highest attempt.
+fn experiment_queries() -> [(&'static str, Query); 3] {
+    let rows = evals::rows_view(evals::EXPERIMENTS);
+    let items = evals::rows_view(evals::DATASET_ITEMS);
+    let versions = evals::rows_view(evals::DATASET_VERSIONS);
+    let runs = format!(
+        "SELECT run_id, name, description, dataset_id, dataset_version, configuration, metadata, \
+         status, error, started_at, finished_at, revision, created_at, written_at AS updated_at \
+         FROM (SELECT *, \
+         min(CASE WHEN revision = 1 THEN written_at END) OVER (PARTITION BY run_id) AS created_at, \
+         row_number() OVER (PARTITION BY run_id ORDER BY revision DESC, written_at DESC) AS pick \
+         FROM {rows} WHERE row_kind = 'run') AS r WHERE pick = 1"
+    );
+    let results = format!(
+        "SELECT run_id, result_id, item_id, item_revision, item_revision_id, attempt, status, \
+         actual_output, error, skip_reason, trace_id, span_id, started_at, finished_at, metadata, \
+         revision, created_at, written_at AS updated_at \
+         FROM (SELECT *, \
+         min(CASE WHEN revision = 1 THEN written_at END) OVER (PARTITION BY result_id) AS created_at, \
+         row_number() OVER (PARTITION BY result_id ORDER BY revision DESC, written_at DESC) AS pick \
+         FROM {rows} WHERE row_kind = 'result') AS r WHERE pick = 1"
+    );
+    [
+        (evals::EXPERIMENT_RUNS, parse_query(&runs)),
+        (
+            evals::EXPERIMENT_RESULTS,
+            parse_query(&format!(
+                "SELECT x.*, i.input, i.expected_output FROM ({results}) AS x \
+                 LEFT JOIN {items} AS i ON i.revision_id = x.item_revision_id"
+            )),
+        ),
+        (
+            evals::EXPERIMENT_RUN_COUNTS,
+            parse_query(&format!(
+                "SELECT r.run_id, count(m.item_id) AS members, \
+                 count(CASE WHEN t.status = 'SUCCEEDED' THEN 1 END) AS succeeded, \
+                 count(CASE WHEN t.status = 'FAILED' THEN 1 END) AS failed, \
+                 count(CASE WHEN t.status = 'SKIPPED' THEN 1 END) AS skipped, \
+                 count(CASE WHEN t.status = 'RUNNING' THEN 1 END) AS running, \
+                 count(CASE WHEN m.item_id IS NOT NULL AND t.status IS NULL THEN 1 END) AS missing \
+                 FROM ({runs}) AS r \
+                 LEFT JOIN {versions} AS m ON m.row_kind = 'member' AND m.dataset_id = r.dataset_id \
+                 AND m.version = r.dataset_version \
+                 LEFT JOIN (SELECT run_id, item_id, status FROM (SELECT run_id, item_id, status, \
+                 row_number() OVER (PARTITION BY run_id, item_id ORDER BY attempt DESC) AS top \
+                 FROM ({results}) AS a) AS b WHERE top = 1) AS t \
+                 ON t.run_id = r.run_id AND t.item_id = m.item_id \
+                 GROUP BY r.run_id"
+            )),
+        ),
+    ]
+}
+
 /// Names a query may not give a CTE: the relations, and the views their expansions read.
 fn reserved(name: &str) -> bool {
     matches!(name, "traces" | "traces_latest")
@@ -482,6 +536,7 @@ fn scope(mut query: Box<Query>) -> Result<String, ReadError> {
         latest_query: latest_query(),
         eval_queries: std::iter::once((evals::SCORES, scores_query()))
             .chain(dataset_queries())
+            .chain(experiment_queries())
             .collect(),
     };
     if let ControlFlow::Break(err) = VisitMut::visit(query.as_mut(), &mut scoper) {

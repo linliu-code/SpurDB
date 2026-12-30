@@ -180,9 +180,9 @@ Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts w
 | `categorical_value` | string | Set when `value_type` is `CATEGORICAL` |
 | `explanation` | string | Optional free text |
 | `metadata` | string | Optional canonical JSON: sorted keys, no insignificant whitespace |
-| `subject_type` | string | `TRACE` or `SPAN` |
-| `subject_id` | string | The trace or span id; not checked against `traces` |
-| `trace_id` | string | Required when `subject_type` is `SPAN` |
+| `subject_type` | string | `TRACE`, `SPAN`, `EXPERIMENT_RESULT` or `EXPERIMENT_RUN` |
+| `subject_id` | string | The trace, span, `result_id` or `run_id`; not checked against `traces` or `experiments` |
+| `trace_id` | string | Required when `subject_type` is `SPAN`; optional for the experiment subjects |
 | `source` | string | `APPLICATION`, `HUMAN` or `EVALUATOR` |
 | `evaluator_name` | string | Optional |
 | `evaluator_version` | string | Optional |
@@ -248,6 +248,45 @@ A stale `if_revision` gets `409` with `current_revision`, unless the request rep
 | `source` | string | Header row: optional canonical JSON, such as `{table, snapshot_id, query}`; stored, not verified |
 | `written_at` | timestamptz | Server time of the publish |
 
+### Experiments
+
+An experiment run executes one configuration (a model, prompt or agent version) over one published dataset version and records a result per item. Runs and results are rows of one table, `experiments`, told apart by `row_kind`, so a result write and a run's finalize commit against the same snapshot: a result never lands after the run is `COMPLETED`, and `COMPLETED` never lands over a result it did not see. Nothing is rewritten; each change is a new row with the next `revision`. Query them through the experiment relations in [Query Schema](#query-schema). [`examples/experiment_run.sh`](../examples/experiment_run.sh) compares two configurations end to end with `curl` and `jq`, and a test runs it.
+
+The writer serves these routes, and answers `501` in Parquet mode:
+
+| Route | Does |
+|---|---|
+| `POST /api/v1/experiments/runs` | Creates a run on an `active` dataset's published `dataset_version`, with `name`, optional `configuration`, `description`, `metadata`, and `status` `PENDING` (default) or `RUNNING`. Retrying with the same `run_id` and content returns the same run; without `run_id` the server mints one, so a retry creates a second run |
+| `PATCH /api/v1/experiments/runs/{run_id}` | Replaces `name`, `description`, `metadata`, `status`, `error`, `started_at` and `finished_at`, with `if_revision`; an omitted field is cleared. `dataset_id`, `dataset_version` and `configuration` never change: repeat or omit them |
+| `POST /api/v1/experiments/runs/{run_id}/results` | Writes 1 to 1000 results, all or none, and returns each one's `result_id`, `item_id`, `attempt` and `revision` |
+
+A result is keyed by (`run_id`, `item_id`, `attempt`) and has `status` `RUNNING`, `SUCCEEDED`, `FAILED` or `SKIPPED`, with optional `actual_output`, `error`, `metadata`, `trace_id`, `span_id`, `started_at` and `finished_at`; `SKIPPED` needs `skip_reason`, and `span_id` needs `trace_id`. The item must be a member of the run's version; `item_revision` and `item_revision_id` are taken from the version and, if sent, must match. A final result (`SUCCEEDED`, `FAILED`, `SKIPPED`) never changes: run the item again as `attempt + 1`. A `RUNNING` result takes an update with `if_revision`. Repeating a result with the same content succeeds without writing, even after the run is finalized, so a client that lost an ack can retry. `result_id` defaults to a hash of the key. A client `result_id` must name no other result in the table, because scores name it, and may not be 64 lowercase hex characters, the form of a derived id.
+
+A run moves `PENDING` → `RUNNING` → `COMPLETED`, and `PENDING` or `RUNNING` → `FAILED` or `CANCELLED`; any other change, and any PATCH of a finished run other than a retry of the one that finished it, returns `409`. Moving to `COMPLETED` checks each member's highest attempt: if one has no result or is still `RUNNING`, nothing is written and the reply is `409` with `{"error": "run has unfinished examples", "missing": [...], "unfinished": [...], "missing_count": n, "unfinished_count": m}`, each list capped at 1000 ids. A finished run accepts no new results; `FAILED` and `CANCELLED` runs keep their partial results. Scores attach to a result or a run with `subject_type` `EXPERIMENT_RESULT` or `EXPERIMENT_RUN` at any time, without changing either.
+
+Each eval write is one Iceberg commit, and a commit costs more as the table's commit count grows, so send results in batches rather than one per request. Spans written by the system under test may carry `trace.observation.metadata.dataset.id`, `.version_id`, `.item.id`, `.item.revision_id`, `.run_id`, `.result_id` and `.attempt` as attributes. They are not checked; `experiments` is the record of which item a run executed.
+
+`experiments`:
+
+| Column | Type | Description |
+|---|---|---|
+| `row_kind` | string | `run` or `result` |
+| `run_id` | string | The run; a result row's owner |
+| `result_id` | string | Result rows: the result's id |
+| `revision` | long | `1`, plus one per change of the run or the result |
+| `content_hash` | string | Hash of the row's content, used to recognise a retry |
+| `written_at` | timestamptz | Server time of the write; never decides which row is current |
+| `name`, `description` | string | Run rows |
+| `dataset_id`, `dataset_version` | string, long | Run rows: the pinned version |
+| `configuration` | string | Run rows: optional canonical JSON |
+| `item_id`, `item_revision`, `item_revision_id` | string, long, string | Result rows: the exact item revision executed |
+| `attempt` | long | Result rows: `1`, `2`, … per item |
+| `status` | string | The run's or the result's status |
+| `actual_output`, `error`, `metadata` | string | Optional canonical JSON; a run row may carry `error` and `metadata` |
+| `skip_reason` | string | Result rows: why a `SKIPPED` item was not run |
+| `trace_id`, `span_id` | string | Result rows: optional; not checked against `traces` |
+| `started_at`, `finished_at` | timestamptz | Optional |
+
 ### Reading eval records over HTTP
 
 The query service serves reads on the UI listener (`SPURDB_DASHBOARD_HOST`, `8080` by default); writes stay on the writer (`4318`). Each GET runs a query over the relation in [Query Schema](#query-schema) that it names, so the API and SQL return the same rows:
@@ -262,10 +301,14 @@ The query service serves reads on the UI listener (`SPURDB_DASHBOARD_HOST`, `808
 | `GET /api/v1/datasets/{dataset_id}/versions/{version}/items` | `dataset_version_items` | `item_id` | |
 | `GET /api/v1/scores` | `scores` | `score_id` | `subject_type`, `subject_id`, `trace_id`, `name`, `value_type`, `source`, `evaluator_name`, `evaluator_version`, `created_from`, `created_to` |
 | `GET /api/v1/scores/{score_id}` | `scores` | | |
+| `GET /api/v1/experiments/runs` | `experiment_runs` | `run_id` | `dataset_id`, `status` |
+| `GET /api/v1/experiments/runs/{run_id}` | `experiment_runs`, with `experiment_run_counts` under `counts` | | |
+| `GET /api/v1/experiments/runs/{run_id}/results` | `experiment_results` | `result_id` | `status`, `item_id` |
+| `GET /api/v1/experiments/runs/{run_id}/results/{result_id}` | `experiment_results` | | |
 
-A list returns `{"rows": [...], "next_cursor": "..."}`, at most `limit` rows (1 to 50, default 50) in page-key order. Pass `next_cursor` back as `cursor` for the next page; it is `null` on the last page. The cursor holds the last page key, so items added or deleted between pages never shift another item across a page boundary. `created_from` and `created_to` are RFC 3339 times, compared to `created_at` as `[from, to)`. A single-record GET, or a list under a dataset or version that does not exist, returns `404`; a deleted item or score is not found. An unknown query parameter returns `400`.
+A list returns `{"rows": [...], "next_cursor": "..."}`, at most `limit` rows (1 to 50, default 50) in page-key order. Pass `next_cursor` back as `cursor` for the next page; it is `null` on the last page. The cursor holds the last page key, so items added or deleted between pages never shift another item across a page boundary. `created_from` and `created_to` are RFC 3339 times, compared to `created_at` as `[from, to)`. A single-record GET, or a list under a dataset, version or run that does not exist, returns `404`; a deleted item or score is not found. An unknown query parameter returns `400`.
 
-Columns stored as JSON text (`metadata`, `input`, `expected_output`, `input_schema`, `expected_output_schema`, a version's `source`) are returned as JSON. A stored null leaves the key out, so an omitted `expected_output` has no key while JSON `null` is `"expected_output": null`. Values are never truncated, up to the writer's 8 MiB request limit. In Parquet mode every eval GET answers `501`, as the writer does.
+Columns stored as JSON text (`metadata`, `input`, `expected_output`, `input_schema`, `expected_output_schema`, a version's `source`, and `configuration`, `actual_output` and `error`) are returned as JSON. A stored null leaves the key out, so an omitted `expected_output` has no key while JSON `null` is `"expected_output": null`. Values are never truncated, up to the writer's 8 MiB request limit. In Parquet mode every eval GET answers `501`, as the writer does.
 
 ```bash
 curl -s -X POST localhost:4318/api/v1/datasets -H 'content-type: application/json' \
@@ -289,6 +332,9 @@ These relations are queryable:
 - `dataset_item_revisions`: every stored item revision, including deletes.
 - `dataset_versions`: one row per published version: `dataset_id`, `version`, `description`, `source`, `item_count` and `created_at`.
 - `dataset_version_items`: one row per item in a version, with the content of the exact revision it pins: `dataset_id`, `version`, `item_id`, `item_revision`, `item_revision_id`, `input`, `expected_output`, `metadata` and the `source_*` columns. The query service loads `dataset_versions` before `dataset_items` at each refresh, so a version it can see always reads back whole.
+- `experiment_runs`: one row per run, its latest revision, with `created_at` and `updated_at` like `datasets`.
+- `experiment_results`: one row per result, its latest revision, with `created_at`, `updated_at`, and the `input` and `expected_output` of the exact item revision the run executed, never the item's current value. Join it to spans on `trace_id` and `span_id`; a span written after its result joins once the span is visible. `experiments` is loaded before the dataset tables, so a result it can see always finds its item revision.
+- `experiment_run_counts`: one row per run with `members` (the items in its version), `succeeded`, `failed`, `skipped`, `running` and `missing`, judging each item by its highest attempt only. A lower attempt never counts, whatever its status.
 
 Without the Iceberg table format, a query that reads an eval relation fails.
 

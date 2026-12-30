@@ -1338,6 +1338,9 @@ async fn get_tables_returns_traces_and_the_eval_relations_with_their_schemas() {
         ("dataset_version_items", "item_revision_id"),
         ("dataset_versions", "item_count"),
         ("datasets", "name"),
+        ("experiment_results", "attempt"),
+        ("experiment_run_counts", "missing"),
+        ("experiment_runs", "dataset_version"),
         ("scores", "revision"),
         ("traces", "span_id"),
     ];

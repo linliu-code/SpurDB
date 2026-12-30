@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Experiment runs and their per-example results, both rows of the one `experiments` table, so a
-//! result write and a run's finalize CAS the same snapshot. Rules: ENG-55110 design (ENG-54836
-//! design page §15), summarised in docs/storage-and-data-models.md#eval-tables.
+//! result write and a run's finalize CAS the same snapshot. Rules:
+//! docs/storage-and-data-models.md#experiments.
 
 use crate::common::evals::{self, Column};
 use crate::writer::evals::datasets::id;

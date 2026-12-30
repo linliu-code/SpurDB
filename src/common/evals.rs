@@ -13,6 +13,9 @@ pub const DATASETS: &str = "datasets";
 pub const DATASET_ITEMS: &str = "dataset_items";
 pub const DATASET_VERSIONS: &str = "dataset_versions";
 pub const EXPERIMENTS: &str = "experiments";
+pub const EXPERIMENT_RUNS: &str = "experiment_runs";
+pub const EXPERIMENT_RESULTS: &str = "experiment_results";
+pub const EXPERIMENT_RUN_COUNTS: &str = "experiment_run_counts";
 
 /// Every eval table, a referencing table before the one it references: the reader loads
 /// them in this order, so an eval row it sees never points at an eval row it cannot see.
@@ -32,6 +35,9 @@ pub const RELATIONS: &[&str] = &[
     DATASET_VERSIONS,
     "dataset_version_items",
     SCORES,
+    EXPERIMENT_RUNS,
+    EXPERIMENT_RESULTS,
+    EXPERIMENT_RUN_COUNTS,
 ];
 
 pub fn is_eval_table(name: &str) -> bool {

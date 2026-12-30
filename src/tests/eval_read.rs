@@ -446,7 +446,10 @@ async fn scores_join_traces_and_hide_their_stored_rows() {
             "dataset_item_revisions",
             "dataset_versions",
             "dataset_version_items",
-            "scores"
+            "scores",
+            "experiment_runs",
+            "experiment_results",
+            "experiment_run_counts"
         ]
     );
     let crate::query_service::sql_policy::Checked::Query(all) =

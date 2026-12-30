@@ -1,7 +1,7 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dataset and score GETs (design §5.3): each one a SELECT over a SQL relation, so API and
+//! Dataset, score and experiment GETs (design §5.3): each one a SELECT over a SQL relation, so API and
 //! SQL reads agree. Keyset pages on the relation's key stay stable while the set changes.
 
 use axum::extract::rejection::QueryRejection;
@@ -49,6 +49,22 @@ pub fn routes(available: bool) -> Router<AppState> {
         .route(
             "/api/v1/scores/{score_id}",
             tracked("score", get(get_score)),
+        )
+        .route(
+            "/api/v1/experiments/runs",
+            tracked("experiment_runs", get(list_runs)),
+        )
+        .route(
+            "/api/v1/experiments/runs/{run_id}",
+            tracked("experiment_run", get(get_run)),
+        )
+        .route(
+            "/api/v1/experiments/runs/{run_id}/results",
+            tracked("experiment_results", get(list_results)),
+        )
+        .route(
+            "/api/v1/experiments/runs/{run_id}/results/{result_id}",
+            tracked("experiment_result", get(get_result)),
         );
     if available {
         return routes;
@@ -65,6 +81,14 @@ const DATASET_JSON: &[&str] = &["metadata", "input_schema", "expected_output_sch
 const ITEM_JSON: &[&str] = &["input", "expected_output", "metadata"];
 const VERSION_JSON: &[&str] = &["source"];
 const SCORE_JSON: &[&str] = &["metadata"];
+const RUN_JSON: &[&str] = &["configuration", "metadata", "error"];
+const RESULT_JSON: &[&str] = &[
+    "actual_output",
+    "error",
+    "metadata",
+    "input",
+    "expected_output",
+];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +96,24 @@ pub struct PageQuery {
     limit: Option<String>,
     cursor: Option<String>,
     status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunQuery {
+    limit: Option<String>,
+    cursor: Option<String>,
+    dataset_id: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultQuery {
+    limit: Option<String>,
+    cursor: Option<String>,
+    status: Option<String>,
+    item_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -449,6 +491,86 @@ async fn get_score(State(s): State<AppState>, Path(id): Path<String>) -> Res {
         SCORE_JSON,
     )
     .await
+}
+
+async fn list_runs(State(s): State<AppState>, q: Result<Query<RunQuery>, QueryRejection>) -> Res {
+    let q = query(q)?;
+    let mut conds = vec![];
+    filter(&mut conds, "dataset_id", &q.dataset_id)?;
+    filter(&mut conds, "status", &q.status)?;
+    let (rows, next) = page(
+        &s,
+        "experiment_runs",
+        conds,
+        "run_id",
+        &q.cursor,
+        limit(&q.limit)?,
+        RUN_JSON,
+    )
+    .await?;
+    Ok(body(rows, next))
+}
+
+async fn get_run(State(s): State<AppState>, Path(id): Path<String>) -> Res {
+    let key = eq("run_id", &id)?;
+    let Json(mut run) = one(
+        &s,
+        format!("SELECT * FROM experiment_runs WHERE {key}"),
+        RUN_JSON,
+    )
+    .await?;
+    let Json(mut counts) = one(
+        &s,
+        format!("SELECT * FROM experiment_run_counts WHERE {key}"),
+        &[],
+    )
+    .await?;
+    if let (Value::Object(run), Value::Object(counts)) = (&mut run, &mut counts) {
+        counts.remove("run_id");
+        run.insert("counts".into(), Value::Object(std::mem::take(counts)));
+    }
+    Ok(Json(run))
+}
+
+async fn list_results(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    q: Result<Query<ResultQuery>, QueryRejection>,
+) -> Res {
+    let q = query(q)?;
+    let mut conds = vec![eq("run_id", &id)?];
+    filter(&mut conds, "status", &q.status)?;
+    filter(&mut conds, "item_id", &q.item_id)?;
+    let (rows, next) = page(
+        &s,
+        "experiment_results",
+        conds,
+        "result_id",
+        &q.cursor,
+        limit(&q.limit)?,
+        RESULT_JSON,
+    )
+    .await?;
+    if rows.is_empty() {
+        exists(
+            &s,
+            format!(
+                "SELECT run_id FROM experiment_runs WHERE {}",
+                eq("run_id", &id)?
+            ),
+        )
+        .await?;
+    }
+    Ok(body(rows, next))
+}
+
+async fn get_result(State(s): State<AppState>, Path((id, result)): Path<(String, String)>) -> Res {
+    let sql = format!(
+        "SELECT * FROM experiment_results WHERE {} AND {}",
+        eq("run_id", &id)?,
+        eq("result_id", &result)?
+    );
+    one(&s, sql, RESULT_JSON).await
 }
 
 #[cfg(test)]
