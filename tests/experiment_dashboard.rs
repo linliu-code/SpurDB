@@ -718,6 +718,37 @@ async fn summary_compare_and_list_follow_the_selection_rules() {
     ]
     .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
     assert_eq!(statuses, want, "{rows}");
+    // One run alone: the run page lists its members through the same selection.
+    let alone =
+        get_ok(&db, "/api/v1/experiments/compare/examples?baseline=cand").await["rows"].clone();
+    let alone: Vec<(String, String)> = alone
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["item_id"].as_str().unwrap().to_string(),
+                r["runs"]["cand"]["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want_alone: Vec<(String, String)> =
+        want.iter().map(|w| (w.0.clone(), w.2.clone())).collect();
+    assert_eq!(alone, want_alone);
+    assert_eq!(
+        db.get("/api/v1/experiments/compare?baseline=base").await.0,
+        400,
+        "aggregates still need a candidate"
+    );
+    assert_eq!(
+        db.get(
+            "/api/v1/experiments/compare/examples?baseline=base&status_change=failed_to_succeeded"
+        )
+        .await
+        .0,
+        400,
+        "filters compare against one candidate"
+    );
     assert_eq!(rows[0]["runs"]["base"]["attempt"], 2, "{rows}");
     assert_eq!(
         rows[0]["runs"]["base"]["attempts"], 2,

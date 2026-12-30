@@ -110,6 +110,7 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly body?: unknown,
   ) {
     super(message);
     this.name = "ApiError";
@@ -120,21 +121,24 @@ async function request(path: string): Promise<Response> {
   const r = await fetch(path);
   if (r.ok) return r;
   let message = `HTTP ${r.status}`;
+  let body: unknown;
   try {
-    const body: unknown = await r.json();
+    body = await r.json();
     if (body && typeof body === "object" && typeof (body as { error?: unknown }).error === "string") {
       message = (body as { error: string }).error;
     }
   } catch {
     // Not JSON: keep the status text.
   }
-  throw new ApiError(r.status, message);
+  throw new ApiError(r.status, message, body);
 }
 
-async function getJson<T>(path: string, params: Record<string, string | boolean | undefined> = {}): Promise<T> {
+type Param = string | boolean | undefined | string[];
+async function getJson<T>(path: string, params: Record<string, Param> = {}): Promise<T> {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== "" && v !== false) q.set(k, String(v));
+    if (Array.isArray(v)) v.forEach((x) => q.append(k, x));
+    else if (v !== undefined && v !== "" && v !== false) q.set(k, String(v));
   }
   const s = q.toString();
   return (await request(s ? `${path}?${s}` : path)).json() as Promise<T>;
@@ -250,4 +254,187 @@ export async function listUsers(q: GroupQuery): Promise<Page<UserRow>> {
 
 export async function getDashboard(r: Partial<Range>): Promise<Dashboard> {
   return getJson("/api/dashboard", { ...r });
+}
+
+// Experiments: shapes mirror src/dashboard/{evals,experiments}.rs.
+export type ResultStatus = "SUCCEEDED" | "FAILED" | "SKIPPED" | "RUNNING" | "MISSING";
+export interface Counts {
+  members: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  running: number;
+  missing: number;
+}
+export interface RunRow {
+  run_id: string;
+  name: string;
+  description: string | null;
+  dataset_id: string;
+  dataset_version: number;
+  configuration: unknown;
+  status: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  counts?: Counts;
+}
+export interface KeysetPage<T> {
+  rows: T[];
+  next_cursor: string | null;
+}
+export interface ResultRow {
+  run_id: string;
+  result_id: string;
+  item_id: string;
+  item_revision: number;
+  item_revision_id: string;
+  attempt: number;
+  status: ResultStatus;
+  input?: unknown;
+  expected_output?: unknown;
+  actual_output?: unknown;
+  error?: unknown;
+  skip_reason: string | null;
+  trace_id: string | null;
+  span_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+}
+export interface Score {
+  score_id: string;
+  name: string;
+  value_type: "NUMERIC" | "BOOLEAN" | "CATEGORICAL";
+  numeric_value: number | null;
+  boolean_value: boolean | null;
+  categorical_value: string | null;
+  explanation: string | null;
+  subject_id: string;
+  trace_id: string | null;
+  source: string | null;
+  evaluator_name: string | null;
+  evaluator_version: string | null;
+}
+export interface Group {
+  group_id: string;
+  name: string;
+  value_type: "NUMERIC" | "BOOLEAN" | "CATEGORICAL";
+  source: string | null;
+  evaluator_name: string | null;
+  evaluator_version: string | null;
+  policy: string;
+  scored: number;
+  missing: number;
+  conflicting: number;
+  mean?: number | null;
+  median?: number | null;
+  true_rate?: number | null;
+  labels?: { label: string; count: number; proportion: number }[] | null;
+}
+export interface Metric {
+  source: string;
+  n: number;
+  mean?: number | null;
+  median?: number | null;
+  total?: number | null;
+  estimated?: boolean;
+  partial?: boolean;
+}
+export interface RunSummary {
+  run_id: string;
+  dataset_id: string;
+  dataset_version: number;
+  status: string;
+  role?: "baseline" | "candidate";
+  counts: Counts;
+  groups: Group[];
+  metrics: Record<string, Metric>;
+  run_scores: Score[];
+}
+export interface PairedGroup {
+  group_id: string;
+  name: string;
+  value_type: Group["value_type"];
+  source: string | null;
+  evaluator_name: string | null;
+  evaluator_version: string | null;
+  policy: string;
+  n_paired: number;
+  direction: "higher" | "lower" | null;
+  delta_mean: number | null;
+  delta_median: number | null;
+  improved: number | null;
+  regressed: number | null;
+  unchanged: number | null;
+  changed?: number | null;
+}
+export interface Comparison {
+  dataset_id: string;
+  dataset_version: number;
+  runs: RunSummary[];
+  paired: { candidate: string; groups: PairedGroup[] }[];
+}
+export interface ExampleRun {
+  run_id: string;
+  item_id: string;
+  result_id?: string;
+  attempt?: number;
+  attempts?: number;
+  status: ResultStatus;
+  actual_output?: unknown;
+  trace_id?: string | null;
+  scores: Score[];
+}
+export interface ExampleRow {
+  item_id: string;
+  item_revision_id: string;
+  runs: Record<string, ExampleRun>;
+}
+/** Score handling chosen by the user: `multi` and `direction` take `<group_id>:<value>`. */
+export interface Rules {
+  multi?: string[];
+  direction?: string[];
+}
+export interface RunQuery {
+  dataset_id?: string;
+  dataset_version?: string;
+  status?: string;
+  cursor?: string;
+}
+export interface ExampleQuery extends Rules {
+  status_change?: string;
+  changed_output?: boolean;
+  improved?: string;
+  regressed?: string;
+  missing?: string;
+  cursor?: string;
+}
+
+const enc = encodeURIComponent;
+export async function listRuns(q: RunQuery): Promise<KeysetPage<RunRow>> {
+  return getJson("/api/v1/experiments/runs", { ...q });
+}
+export async function getRun(id: string): Promise<RunRow> {
+  return getJson(`/api/v1/experiments/runs/${enc(id)}`);
+}
+export async function runSummary(id: string, r: Rules = {}): Promise<RunSummary> {
+  return getJson(`/api/v1/experiments/runs/${enc(id)}/summary`, { ...r });
+}
+export async function listResults(run: string, itemId?: string): Promise<KeysetPage<ResultRow>> {
+  return getJson(`/api/v1/experiments/runs/${enc(run)}/results`, { item_id: itemId });
+}
+export async function compareRuns(baseline: string, candidates: string[], r: Rules = {}): Promise<Comparison> {
+  return getJson("/api/v1/experiments/compare", { baseline, candidate: candidates, ...r });
+}
+/** One row per member of the baseline's version; with no candidates, one run's members. */
+export async function compareExamples(
+  baseline: string,
+  candidates: string[],
+  q: ExampleQuery = {},
+): Promise<KeysetPage<ExampleRow>> {
+  return getJson("/api/v1/experiments/compare/examples", { baseline, candidate: candidates, ...q });
+}
+export async function resultScores(resultId: string): Promise<KeysetPage<Score>> {
+  return getJson("/api/v1/scores", { subject_type: "EXPERIMENT_RESULT", subject_id: resultId, limit: "50" });
 }

@@ -4,6 +4,9 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { Layout } from "./components/Layout";
+import { ExperimentCompare } from "./pages/ExperimentCompare";
+import { ExperimentRun } from "./pages/ExperimentRun";
+import { Experiments } from "./pages/Experiments";
 import { Observations } from "./pages/Observations";
 import { Sessions } from "./pages/Sessions";
 import { Traces } from "./pages/Traces";
@@ -20,6 +23,9 @@ export function App() {
         <Route path="/observations" element={<Observations />} />
         <Route path="/sessions" element={<Sessions />} />
         <Route path="/users" element={<Users />} />
+        <Route path="/experiments" element={<Experiments />} />
+        <Route path="/experiments/compare" element={<ExperimentCompare />} />
+        <Route path="/experiments/:runId" element={<ExperimentRun />} />
         <Route
           path="/dashboard"
           element={

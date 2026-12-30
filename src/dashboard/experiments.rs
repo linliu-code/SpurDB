@@ -545,10 +545,11 @@ struct Comparison {
     rules: Rules,
 }
 
-/// The runs of a comparison, validated: 1 to 5 distinct candidates on the baseline's version.
+/// The runs of a comparison, validated: `min` to 5 distinct candidates on the baseline's version.
 async fn comparison(
     s: &AppState,
     pairs: &[(String, String)],
+    min: usize,
 ) -> Result<Result<Comparison, Response>, UiError> {
     let baseline = single(pairs, "baseline")?
         .ok_or_else(|| UiError::BadRequest("baseline is required".into()))?
@@ -557,9 +558,9 @@ async fn comparison(
         .into_iter()
         .map(str::to_string)
         .collect();
-    if candidates.is_empty() || candidates.len() > MAX_CANDIDATES {
+    if candidates.len() < min || candidates.len() > MAX_CANDIDATES {
         return Err(UiError::BadRequest(format!(
-            "give 1 to {MAX_CANDIDATES} candidates"
+            "give {min} to {MAX_CANDIDATES} candidates"
         )));
     }
     let mut seen = HashSet::from([baseline.as_str()]);
@@ -607,7 +608,7 @@ fn resolved(alias: &str) -> String {
 
 async fn compare(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<Response, UiError> {
     let pairs = params(raw, &["baseline", "candidate", "multi", "direction"])?;
-    let c = match comparison(&s, &pairs).await? {
+    let c = match comparison(&s, &pairs, 1).await? {
         Ok(c) => c,
         Err(resp) => return Ok(resp),
     };
@@ -752,7 +753,7 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
             "changed_output",
         ],
     )?;
-    let c = match comparison(&s, &pairs).await? {
+    let c = match comparison(&s, &pairs, 0).await? {
         Ok(c) => c,
         Err(resp) => return Ok(resp),
     };
@@ -779,7 +780,10 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
             "example filters compare one candidate with the baseline".into(),
         ));
     }
-    let cand = sql_value(&c.candidates[0])?;
+    let cand = match c.candidates.first() {
+        Some(id) => sql_value(id)?,
+        None => "NULL".to_string(),
+    };
     let mut joins = vec![format!(
         "LEFT JOIN sel AS b ON b.run_id = {base} AND b.item_id = m.item_id \
          LEFT JOIN sel AS c ON c.run_id = {cand} AND c.item_id = m.item_id"
