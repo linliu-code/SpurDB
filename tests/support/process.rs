@@ -50,6 +50,30 @@ impl Spurdb {
     }
 
     async fn start_in(dir: PathBuf, table: &str) -> Self {
+        // A free port is found by binding :0 and closing it before spurdb binds it, so a
+        // concurrent test can take it in between; that start retries on new ports.
+        for _ in 0..5 {
+            let log = dir.join("spurdb.log");
+            let before = std::fs::metadata(&log).map_or(0, |m| m.len() as usize);
+            match Self::try_start(dir.clone(), table).await {
+                Ok(db) => return db,
+                Err(mut db) => {
+                    let logs = db.logs();
+                    if !logs
+                        .get(before..)
+                        .unwrap_or("")
+                        .contains("Address already in use")
+                    {
+                        panic!("spurdb exited: {logs}");
+                    }
+                    db.dir = PathBuf::new();
+                }
+            }
+        }
+        panic!("spurdb found no free ports in 5 starts");
+    }
+
+    async fn try_start(dir: PathBuf, table: &str) -> Result<Self, Box<Self>> {
         let listeners: Vec<_> = (0..6)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -98,21 +122,24 @@ impl Spurdb {
             http: reqwest::Client::new(),
         };
         for health in [&addr[0], &addr[2], &addr[4]] {
-            db.healthy(health).await;
+            if !db.healthy(health).await {
+                return Err(Box::new(db));
+            }
         }
-        db
+        Ok(db)
     }
 
-    async fn healthy(&mut self, addr: &str) {
+    /// False when spurdb exited before `addr` answered.
+    async fn healthy(&mut self, addr: &str) -> bool {
         for _ in 0..300 {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("spurdb exited {status}: {}", self.logs());
+            if self.child.try_wait().unwrap().is_some() {
+                return false;
             }
             if reqwest::get(format!("http://{addr}/health"))
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
-                return;
+                return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
