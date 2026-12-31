@@ -96,6 +96,30 @@ async def test_spans_made_inside_the_task_nest_under_it(kind):
     assert len({c.parent.span_id for c in calls}) == 3
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+async def test_spans_made_inside_an_evaluator_nest_under_its_evaluator_span(kind):
+    p, exp = provider()
+    tracer = p.get_tracer("app")
+
+    @evaluator(name="judge", version="1")
+    def sync_judge(input, output, expected_output, metadata, ctx):
+        with tracer.start_as_current_span("llm.call"):
+            return Score("ok", True)
+
+    @evaluator(name="judge", version="1")
+    async def async_judge(input, output, expected_output, metadata, ctx):
+        with tracer.start_as_current_span("llm.call"):
+            await asyncio.sleep(0)
+            return Score("ok", True)
+
+    await run(FakeServer(ITEMS[:3]), task=double, evaluators=[sync_judge if kind == "sync" else async_judge],
+              tracer_provider=p)
+    parents = {s.context.span_id: s for s in spans(exp, "experiment.evaluator")}
+    calls = spans(exp, "llm.call")
+    assert len(calls) == 3 and all(c.parent is not None and c.parent.span_id in parents for c in calls)
+    assert len({c.parent.span_id for c in calls}) == 3
+
+
 async def test_a_failed_task_span_is_an_error():
     p, exp = provider()
 
