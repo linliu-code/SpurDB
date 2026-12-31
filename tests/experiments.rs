@@ -334,6 +334,22 @@ async fn runs_and_results_behave_as_issue_20_asks_and_the_gets_match_sql() {
         &[r#""q1"|"e1""#],
     )
     .await;
+    db.eventually(
+        "SELECT item_id, actual_output, error, skip_reason FROM experiment_results \
+         WHERE run_id = 'base' ORDER BY item_id",
+        &[
+            r#"a|{"answer":"a1"}|NULL|NULL"#,
+            r#"b|NULL|{"type":"timeout"}|NULL"#,
+            "c|NULL|NULL|no tool",
+        ],
+    )
+    .await;
+    db.eventually(
+        "SELECT attempt, status FROM experiment_results WHERE run_id = 'alt' AND item_id = 'a' \
+         ORDER BY attempt",
+        &["1|FAILED", "2|SUCCEEDED"],
+    )
+    .await;
     let mut done = result("b", 1, "SUCCEEDED");
     done["if_revision"] = json!(1);
     let updated = ok(&db, "POST", alt_results, batch(vec![done])).await;
