@@ -291,7 +291,6 @@ export function ExperimentCompare() {
           </label>
         ))}
         <RangeFilter
-          key={RANGE_PARAMS.map((p) => params.get(p)).join("|")}
           params={params}
           groups={[...allGroups.values()].filter((g) => g.value_type === "NUMERIC")}
           disabled={!oneCandidate}
@@ -404,6 +403,14 @@ function RangeFilter(props: {
   const [group, setGroup] = useState(gMin || gMax);
   const [min, setMin] = useState(vMin);
   const [max, setMax] = useState(vMax);
+  // Follow the URL when it changes (back, a link), without remounting: that would drop focus.
+  const fromUrl = RANGE_PARAMS.map((p) => params.get(p)).join("|");
+  useEffect(() => {
+    setSide(initialSide);
+    setGroup(gMin || gMax);
+    setMin(vMin);
+    setMax(vMax);
+  }, [fromUrl]);
   const commit = (next: { side?: string; group?: string } = {}) => {
     const sd = next.side ?? side;
     const g = next.group ?? group;

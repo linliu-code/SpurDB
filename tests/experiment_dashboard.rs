@@ -800,6 +800,7 @@ async fn summary_compare_and_list_follow_the_selection_rules() {
     for bad in [
         ex("&candidate_status=PENDING"),
         "/api/v1/experiments/compare/examples?baseline=base&candidate_status=FAILED".into(),
+        ex("&candidate=cand2&baseline_status=FAILED"),
     ] {
         assert_eq!(db.get(&bad).await.0, 400, "{bad}");
     }
@@ -814,6 +815,7 @@ async fn summary_compare_and_list_follow_the_selection_rules() {
             vec!["a", "b"],
         ),
         (format!("&baseline_max={id1}:1"), vec!["a", "b", "c"]),
+        (format!("&baseline_max={id1}:0.4"), vec!["b", "c"]),
         (format!("&baseline_min={id2}:0"), vec!["a"]),
         (
             format!("&baseline_min={id2}:0&multi={id2}:mean"),

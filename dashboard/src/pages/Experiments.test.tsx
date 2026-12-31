@@ -252,8 +252,10 @@ describe("compare", () => {
     fireEvent.change(screen.getByLabelText("value range min"), { target: { value: "0.5" } });
     fireEvent.change(screen.getByLabelText("value range max"), { target: { value: "0.9" } });
     expect(last().get("candidate_min")).toBeNull();
-    fireEvent.blur(screen.getByLabelText("value range max"));
+    const maxInput = screen.getByLabelText("value range max");
+    fireEvent.blur(screen.getByLabelText("value range min"));
     await vi.waitFor(() => expect(last().get("candidate_max")).toBe(`${ACC}:0.9`));
+    expect(screen.getByLabelText("value range max"), "applying a bound keeps the inputs, and focus").toBe(maxInput);
     expect(last().get("candidate_min")).toBe(`${ACC}:0.5`);
     fireEvent.change(screen.getByLabelText("value range run"), { target: { value: "baseline" } });
     await vi.waitFor(() => expect(last().get("baseline_min")).toBe(`${ACC}:0.5`));
