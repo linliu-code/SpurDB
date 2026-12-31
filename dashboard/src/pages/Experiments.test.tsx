@@ -235,6 +235,32 @@ describe("compare", () => {
     );
   });
 
+  it("filters examples by each run's status and by a numeric group's value range", async () => {
+    const cs = api();
+    renderAt(url);
+    await screen.findByRole("table", { name: "examples" });
+    const last = () => calls(cs, "/api/v1/experiments/compare/examples").at(-1)!.url.searchParams;
+    fireEvent.change(screen.getByLabelText("baseline status"), { target: { value: "FAILED" } });
+    fireEvent.change(screen.getByLabelText("candidate status"), { target: { value: "MISSING" } });
+    await vi.waitFor(() => expect(last().get("candidate_status")).toBe("MISSING"));
+    expect(last().get("baseline_status")).toBe("FAILED");
+    expect(screen.getAllByRole("option", { name: "MISSING (no result)" })).toHaveLength(2);
+
+    const exact = screen.getByLabelText("value range group");
+    expect(within(exact).queryByRole("option", { name: new RegExp(fx.baseSummary.groups[1]!.name) })).toBeNull();
+    fireEvent.change(exact, { target: { value: ACC } });
+    fireEvent.change(screen.getByLabelText("value range min"), { target: { value: "0.5" } });
+    fireEvent.change(screen.getByLabelText("value range max"), { target: { value: "0.9" } });
+    expect(last().get("candidate_min")).toBeNull();
+    fireEvent.blur(screen.getByLabelText("value range max"));
+    await vi.waitFor(() => expect(last().get("candidate_max")).toBe(`${ACC}:0.9`));
+    expect(last().get("candidate_min")).toBe(`${ACC}:0.5`);
+    fireEvent.change(screen.getByLabelText("value range run"), { target: { value: "baseline" } });
+    await vi.waitFor(() => expect(last().get("baseline_min")).toBe(`${ACC}:0.5`));
+    expect(last().get("candidate_min")).toBeNull();
+    expect(last().get("baseline_max")).toBe(`${ACC}:0.9`);
+  });
+
   it("drills down from a regressed example to the candidate's result", async () => {
     api();
     renderAt(url);

@@ -779,6 +779,59 @@ async fn summary_compare_and_list_follow_the_selection_rules() {
         items(get_ok(&db, &ex("&status_change=succeeded_to_failed")).await),
         ["c"]
     );
+    // Each run's own status, MISSING included, and on a run alone.
+    for (q, want) in [
+        ("&candidate_status=FAILED", vec!["c"]),
+        ("&candidate_status=MISSING", vec!["e"]),
+        ("&baseline_status=FAILED", vec!["d"]),
+        (
+            "&baseline_status=FAILED&candidate_status=RUNNING",
+            vec!["d"],
+        ),
+        (
+            "&baseline_status=SUCCEEDED&candidate_status=SUCCEEDED",
+            vec!["a", "b"],
+        ),
+    ] {
+        assert_eq!(items(get_ok(&db, &ex(q)).await), want, "{q}");
+    }
+    let run_page = "/api/v1/experiments/compare/examples?baseline=cand&baseline_status=MISSING";
+    assert_eq!(items(get_ok(&db, run_page).await), ["e"]);
+    for bad in [
+        ex("&candidate_status=PENDING"),
+        "/api/v1/experiments/compare/examples?baseline=base&candidate_status=FAILED".into(),
+    ] {
+        assert_eq!(db.get(&bad).await.0, 400, "{bad}");
+    }
+    // Value ranges on a NUMERIC group's policy-resolved value, bounds inclusive, missing never inside.
+    let id1 = enc(&gid(&base, G1));
+    let id2 = enc(&gid(&base, G2));
+    for (q, want) in [
+        (format!("&candidate_max={id1}:0.7"), vec!["b"]),
+        (format!("&candidate_min={id1}:0.7"), vec!["a"]),
+        (
+            format!("&baseline_min={id1}:0.4&baseline_max={id1}:0.85"),
+            vec!["a", "b"],
+        ),
+        (format!("&baseline_max={id1}:1"), vec!["a", "b", "c"]),
+        (format!("&baseline_min={id2}:0"), vec!["a"]),
+        (
+            format!("&baseline_min={id2}:0&multi={id2}:mean"),
+            vec!["a", "b"],
+        ),
+        (
+            format!("&candidate_min={id1}:0.5&candidate_status=SUCCEEDED&baseline_max={id1}:0.5"),
+            vec!["b"],
+        ),
+    ] {
+        assert_eq!(items(get_ok(&db, &ex(&q)).await), want, "{q}");
+    }
+    for bad in [
+        ex(&format!("&candidate_min={}:0.5", enc(&id3))),
+        ex(&format!("&candidate_min={id1}:high")),
+    ] {
+        assert_eq!(db.get(&bad).await.0, 400, "{bad}");
+    }
     let twice = ex(&format!("&improved={0}&improved={0}", enc(&id3)));
     assert_eq!(db.get(&twice).await.0, 400, "a repeated filter is refused");
     let mut paged = Vec::new();

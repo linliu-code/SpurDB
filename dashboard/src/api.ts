@@ -408,6 +408,13 @@ export interface ExampleQuery extends Rules {
   improved?: string;
   regressed?: string;
   missing?: string;
+  baseline_status?: string;
+  candidate_status?: string;
+  /** `<group_id>:<bound>`, inclusive, on a NUMERIC group's policy-resolved value. */
+  baseline_min?: string;
+  baseline_max?: string;
+  candidate_min?: string;
+  candidate_max?: string;
   cursor?: string;
 }
 

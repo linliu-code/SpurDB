@@ -1,7 +1,7 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { compareExamples, compareRuns, type ExampleRow, type Group, type PairedGroup } from "../api";
 import { evaluator, groupValue, keyed, MetricsTable, policies, scoreValue, StatusBadge, useLoad, useMore } from "../components/experiments";
@@ -11,6 +11,9 @@ import { useTraceParam } from "./experimentTrace";
 import s from "./Pages.module.css";
 
 const GROUP_FILTERS = ["improved", "regressed", "missing"] as const;
+const SIDES = ["baseline", "candidate"] as const;
+const RANGE_PARAMS = SIDES.flatMap((side) => [`${side}_min`, `${side}_max`]);
+const RESULT_STATUSES = ["SUCCEEDED", "FAILED", "SKIPPED", "RUNNING"] as const;
 const DIRECTION_KEY = "spurdb.experiments.direction.";
 
 const signed = (v: number | null) => (v === null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(3)}`);
@@ -38,6 +41,9 @@ export function ExperimentCompare() {
     status_change: params.get("status_change") ?? undefined,
     changed_output: params.get("changed_output") === "true",
     ...Object.fromEntries(GROUP_FILTERS.map((f) => [f, params.get(f) ?? undefined])),
+    ...Object.fromEntries(
+      [...SIDES.map((side) => `${side}_status`), ...RANGE_PARAMS].map((f) => [f, params.get(f) ?? undefined]),
+    ),
   };
   const runsKey = JSON.stringify([baseline, candidates, multi, direction]);
   const cmp = useLoad(runsKey, () => compareRuns(baseline, candidates, rules));
@@ -265,6 +271,33 @@ export function ExperimentCompare() {
           />
           changed output
         </label>
+        {SIDES.map((side) => (
+          <label key={side}>
+            {side} status
+            <select
+              aria-label={`${side} status`}
+              disabled={!oneCandidate}
+              value={params.get(`${side}_status`) ?? ""}
+              onChange={(ev) => update({ [`${side}_status`]: ev.target.value })}
+            >
+              <option value="">any</option>
+              {RESULT_STATUSES.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+              <option value="MISSING">MISSING (no result)</option>
+            </select>
+          </label>
+        ))}
+        <RangeFilter
+          key={RANGE_PARAMS.map((p) => params.get(p)).join("|")}
+          params={params}
+          groups={[...allGroups.values()].filter((g) => g.value_type === "NUMERIC")}
+          disabled={!oneCandidate}
+          label={label}
+          update={update}
+        />
         {GROUP_FILTERS.map((f) => (
           <label key={f}>
             {f} in
@@ -348,5 +381,92 @@ export function ExperimentCompare() {
       )}
       {trace.drawer}
     </div>
+  );
+}
+
+/** One value range at a time; the bounds apply on blur or Enter, so typing does not refetch. */
+function RangeFilter(props: {
+  params: URLSearchParams;
+  groups: Group[];
+  disabled: boolean;
+  label: (g: Group) => string;
+  update: (changes: Record<string, string | null>) => void;
+}) {
+  const { params } = props;
+  const initialSide = SIDES.find((sd) => params.has(`${sd}_min`) || params.has(`${sd}_max`)) ?? "candidate";
+  const split = (v: string | null): [string, string] => {
+    const i = v?.lastIndexOf(":") ?? -1;
+    return i < 0 ? ["", ""] : [v!.slice(0, i), v!.slice(i + 1)];
+  };
+  const [gMin, vMin] = split(params.get(`${initialSide}_min`));
+  const [gMax, vMax] = split(params.get(`${initialSide}_max`));
+  const [side, setSide] = useState<string>(initialSide);
+  const [group, setGroup] = useState(gMin || gMax);
+  const [min, setMin] = useState(vMin);
+  const [max, setMax] = useState(vMax);
+  const commit = (next: { side?: string; group?: string } = {}) => {
+    const sd = next.side ?? side;
+    const g = next.group ?? group;
+    const changes: Record<string, string | null> = Object.fromEntries(RANGE_PARAMS.map((p) => [p, null]));
+    if (g && min.trim()) changes[`${sd}_min`] = `${g}:${min.trim()}`;
+    if (g && max.trim()) changes[`${sd}_max`] = `${g}:${max.trim()}`;
+    props.update(changes);
+  };
+  const onKey = (ev: KeyboardEvent) => ev.key === "Enter" && commit();
+  return (
+    <label>
+      value range
+      <select
+        aria-label="value range run"
+        disabled={props.disabled}
+        value={side}
+        onChange={(ev) => {
+          setSide(ev.target.value);
+          commit({ side: ev.target.value });
+        }}
+      >
+        {SIDES.map((sd) => (
+          <option key={sd} value={sd}>
+            {sd}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="value range group"
+        disabled={props.disabled}
+        value={group}
+        onChange={(ev) => {
+          setGroup(ev.target.value);
+          commit({ group: ev.target.value });
+        }}
+      >
+        <option value="">—</option>
+        {props.groups.map((g) => (
+          <option key={g.group_id} value={g.group_id}>
+            {props.label(g)}
+          </option>
+        ))}
+      </select>
+      <input
+        type="number"
+        aria-label="value range min"
+        placeholder="min"
+        disabled={props.disabled}
+        value={min}
+        onChange={(ev) => setMin(ev.target.value)}
+        onBlur={() => commit()}
+        onKeyDown={onKey}
+      />
+      <input
+        type="number"
+        aria-label="value range max"
+        placeholder="max"
+        disabled={props.disabled}
+        value={max}
+        onChange={(ev) => setMax(ev.target.value)}
+        onBlur={() => commit()}
+        onKeyDown={onKey}
+      />
+    </label>
   );
 }

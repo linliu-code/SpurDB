@@ -751,6 +751,12 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
             "regressed",
             "missing",
             "changed_output",
+            "baseline_status",
+            "candidate_status",
+            "baseline_min",
+            "baseline_max",
+            "candidate_min",
+            "candidate_max",
         ],
     )?;
     let c = match comparison(&s, &pairs, 0).await? {
@@ -786,11 +792,69 @@ async fn examples(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Result<
         Some(id) => sql_value(id)?,
         None => "NULL".to_string(),
     };
+    let sides = [
+        ("baseline", "b", base.clone()),
+        ("candidate", "c", cand.clone()),
+    ];
+    let mut side_conds = Vec::new();
+    let mut side_joins = Vec::new();
+    for (side, alias, run) in &sides {
+        let keys = [
+            (format!("{side}_status"), None),
+            (format!("{side}_min"), Some(">=")),
+            (format!("{side}_max"), Some("<=")),
+        ];
+        for (param, op) in keys {
+            let Some(v) = single(&pairs, &param)? else {
+                continue;
+            };
+            if c.candidates.len() > 1 || (*side == "candidate" && c.candidates.is_empty()) {
+                return Err(UiError::BadRequest(format!(
+                    "{param} needs exactly one candidate, or none for baseline filters"
+                )));
+            }
+            let Some(op) = op else {
+                side_conds.push(match v {
+                    "MISSING" => format!("{alias}.result_id IS NULL"),
+                    "SUCCEEDED" | "FAILED" | "SKIPPED" | "RUNNING" => {
+                        format!("{alias}.status = '{v}'")
+                    }
+                    _ => {
+                        return Err(UiError::BadRequest(format!(
+                            "{param} is SUCCEEDED, FAILED, SKIPPED, RUNNING or MISSING, not {v}"
+                        )))
+                    }
+                });
+                continue;
+            };
+            let (k, bound) = split_group(v, &param)?;
+            if k[1].as_deref() != Some("NUMERIC") {
+                return Err(UiError::BadRequest(format!(
+                    "{param} needs a NUMERIC group"
+                )));
+            }
+            let bound: f64 = bound
+                .parse()
+                .ok()
+                .filter(|b: &f64| b.is_finite())
+                .ok_or_else(|| {
+                    UiError::BadRequest(format!("{param} bound {bound} is not a number"))
+                })?;
+            let r = format!("r{}", side_joins.len());
+            side_joins.push(format!(
+                "LEFT JOIN res AS {r} ON {r}.run_id = {run} AND {r}.item_id = m.item_id AND {}",
+                key_cond(&format!("{r}."), &k)?
+            ));
+            side_conds.push(format!("{r}.num {op} {bound:?}"));
+        }
+    }
     let mut joins = vec![format!(
         "LEFT JOIN sel AS b ON b.run_id = {base} AND b.item_id = m.item_id \
          LEFT JOIN sel AS c ON c.run_id = {cand} AND c.item_id = m.item_id"
     )];
     let mut conds = Vec::new();
+    joins.extend(side_joins);
+    conds.extend(side_conds);
     if let Some(after) = after {
         conds.push(format!("m.item_id > {after}"));
     }
