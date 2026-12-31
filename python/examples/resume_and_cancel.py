@@ -67,7 +67,9 @@ def experiment(version: int, name: str, **kw):
 
 async def cancel_demo(client: SpurDBClient, version: int) -> None:
     handle = start_experiment(client, **experiment(version, "cancelled", evaluators=[exact_match]))
-    await asyncio.sleep(1.0)
+    while calls < 4:
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.5)  # time to publish what finished
     # Stops scheduling, publishes what finished, and finalizes the run CANCELLED; acknowledged results stay.
     handle.cancel()
     summary = await handle.wait()

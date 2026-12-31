@@ -44,7 +44,7 @@ def test_resume_and_cancel_resumes_without_rerunning_succeeded_items():
         out = run_example(db, "resume_and_cancel.py")
     finally:
         spurdb_server.stop(db)
-    assert re.search(r"^cancel: CANCELLED succeeded=\d+ exit_code=8$", out, re.M), out
+    assert re.search(r"^cancel: CANCELLED succeeded=[1-9]\d* exit_code=8$", out, re.M), out
     assert re.search(r"still RUNNING$", out, re.M), out
     m = re.search(r"^resume: COMPLETED succeeded=12 task_calls_this_session=(\d+) exit_code=0$", out, re.M)
     assert m and int(m.group(1)) <= 9, out
