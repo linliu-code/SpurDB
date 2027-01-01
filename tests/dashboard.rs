@@ -1624,6 +1624,7 @@ async fn sql_views_answer_cost_and_shape_questions_like_the_dashboard() {
         ("output_tokens", 200.0.into()),
         ("cache_read_tokens", 50.0.into()),
         ("cache_write_tokens", 7.0.into()),
+        ("total_tokens", 1257.0.into()),
         ("user_id", "alice".into()),
         ("session_id", "sess-1".into()),
     ] {
