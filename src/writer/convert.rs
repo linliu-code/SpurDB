@@ -18,6 +18,9 @@ const SESSION_ID: Key = "trace.session.id";
 const TRACE_NAME: Key = "trace.name";
 const CLAUDE_CODE_SCOPE: &str = "com.anthropic.claude_code.tracing";
 const CLAUDE_CODE_PROMPT: Key = "user_prompt";
+const CLAUDE_CODE_TOOL_SPAN: &str = "claude_code.tool";
+const CLAUDE_CODE_TOOL_ARGS: [Key; 2] = ["file_path", "full_command"];
+const CLAUDE_CODE_TOOL_OUTPUT: &str = "tool.output";
 const TRACE_TAGS: Key = "trace.tags";
 const RELEASE: Key = "trace.release";
 const VERSION: Key = "trace.version";
@@ -854,12 +857,13 @@ fn input_output(span: &Span) -> (Option<Payload<'_>>, Option<Payload<'_>>) {
             other => Payload::Json(other.to_json()),
         })
     };
-    let input = explicit(OBSERVATION_INPUT).or_else(|| {
-        (span.scope_name.as_deref() == Some(CLAUDE_CODE_SCOPE))
-            .then(|| explicit(CLAUDE_CODE_PROMPT))
-            .flatten()
-    });
-    let output = explicit(OBSERVATION_OUTPUT);
+    let claude_code = span.scope_name.as_deref() == Some(CLAUDE_CODE_SCOPE);
+    let claude_tool = claude_code && span.name == CLAUDE_CODE_TOOL_SPAN;
+    let input = explicit(OBSERVATION_INPUT)
+        .or_else(|| claude_code.then(|| explicit(CLAUDE_CODE_PROMPT)).flatten())
+        .or_else(|| claude_tool.then(|| claude_tool_input(span)).flatten());
+    let output = explicit(OBSERVATION_OUTPUT)
+        .or_else(|| claude_tool.then(|| claude_tool_output(span)).flatten());
     if input.is_some() && output.is_some() {
         return (input, output);
     }
@@ -876,6 +880,37 @@ fn input_output(span: &Span) -> (Option<Payload<'_>>, Option<Payload<'_>>) {
         input.or(event_input.map(Payload::Json)),
         output.or(event_output.map(Payload::Json)),
     )
+}
+
+fn claude_tool_input(span: &Span) -> Option<Payload<'_>> {
+    let args: serde_json::Map<_, _> = CLAUDE_CODE_TOOL_ARGS
+        .iter()
+        .filter_map(|&k| attr(&span.attributes, k).map(|v| (k.to_string(), v.to_json())))
+        .collect();
+    (!args.is_empty()).then_some(Payload::Json(serde_json::Value::Object(args)))
+}
+
+fn claude_tool_output(span: &Span) -> Option<Payload<'_>> {
+    use serde_json::Value as J;
+    let mut outputs: Vec<J> = span
+        .events
+        .iter()
+        .filter(|e| e.name == CLAUDE_CODE_TOOL_OUTPUT && !e.attributes.is_empty())
+        .map(|e| {
+            let fields = sorted(&e.attributes);
+            J::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), v.to_json()))
+                    .collect(),
+            )
+        })
+        .collect();
+    match outputs.len() {
+        0 => None,
+        1 => outputs.pop().map(Payload::Json),
+        _ => Some(Payload::Json(J::Array(outputs))),
+    }
 }
 
 fn span_events_input_output(
