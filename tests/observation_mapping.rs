@@ -409,3 +409,61 @@ fn non_message_span_events_do_not_fill_input_or_output() {
     sp.events = vec![event("retry", &[("attempt", AnyValue::Int(2))])];
     assert_eq!(io(&sp), (None, None));
 }
+
+const CLAUDE_CODE: &str = "com.anthropic.claude_code.tracing";
+
+fn attributes(sp: &Span) -> std::collections::BTreeMap<String, String> {
+    match convert(sp, 1).record.columns.get("attributes") {
+        Some(Value::StrMap(m)) => m.clone(),
+        None | Some(Value::Null) => Default::default(),
+        other => panic!("attributes: expected StrMap, got {other:?}"),
+    }
+}
+
+fn claude_code(name: &str, attrs: &[(&str, AnyValue)]) -> Span {
+    let mut sp = span(attrs);
+    sp.scope_name = Some(CLAUDE_CODE.into());
+    sp.name = name.into();
+    sp
+}
+
+#[test]
+fn claude_code_user_prompt_becomes_input() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[
+            ("user_prompt", s("why is the job slow?")),
+            ("user_prompt_length", AnyValue::Int(20)),
+        ],
+    );
+    assert_eq!(io(&sp), (Some("why is the job slow?".into()), None));
+    let a = attributes(&sp);
+    assert!(!a.contains_key("user_prompt"), "{a:?}");
+    assert_eq!(a["user_prompt_length"], "20");
+}
+
+#[test]
+fn claude_code_redacted_prompt_is_stored_verbatim() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[("user_prompt", s("<REDACTED>"))],
+    );
+    assert_eq!(io(&sp), (Some("<REDACTED>".into()), None));
+}
+
+#[test]
+fn user_prompt_from_another_scope_is_not_input() {
+    let mut sp = span(&[("user_prompt", s("hi"))]);
+    sp.scope_name = Some("some-other-sdk".into());
+    assert_eq!(io(&sp), (None, None));
+    assert_eq!(attributes(&sp)["user_prompt"], "hi");
+}
+
+#[test]
+fn claude_code_span_without_prompt_keeps_generic_mapping() {
+    let sp = claude_code(
+        "claude_code.llm_request",
+        &[("input.value", s("oi-in")), ("output.value", s("oi-out"))],
+    );
+    assert_eq!(io(&sp), (Some("oi-in".into()), Some("oi-out".into())));
+}
