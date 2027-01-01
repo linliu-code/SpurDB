@@ -614,3 +614,23 @@ fn explicit_input_keeps_claude_code_tool_output() {
     let want = r#"{"bash_command":"echo x","output":"x"}"#;
     assert_eq!(io(&sp), (Some("in".into()), Some(want.into())));
 }
+
+#[test]
+fn claude_code_tool_redacted_and_truncated_values_are_stored_verbatim() {
+    let cut = r#"[{"oldStart":1,"lines":["-a","#;
+    let sp = claude_tool(
+        &[("full_command", s("<REDACTED>"))],
+        vec![event(
+            "tool.output",
+            &[("diff", s(cut)), ("file_path", s("/a"))],
+        )],
+    );
+    let want_out = serde_json::json!({"diff": cut, "file_path": "/a"}).to_string();
+    assert_eq!(
+        io(&sp),
+        (
+            Some(r#"{"full_command":"<REDACTED>"}"#.into()),
+            Some(want_out)
+        )
+    );
+}
