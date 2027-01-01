@@ -163,3 +163,78 @@ impl Catalog for PinnedBase {
         self.inner.register_table(t, m).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writer::evals::table::tests::{scratch, sql_config};
+    use iceberg::spec::{
+        DataContentType, DataFileBuilder, DataFileFormat, NestedField, PrimitiveType, Schema,
+        Struct, Type,
+    };
+    use std::time::Duration;
+
+    fn file(table: &Table, name: &str) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(format!(
+                "{}/data/{name}.parquet",
+                table.metadata().location()
+            ))
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .record_count(1)
+            .file_size_in_bytes(1)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pinned_conflict_is_not_retried_whatever_the_table_retry_settings() {
+        let dir = scratch("evals-cas-retry");
+        let cfg = sql_config(&dir, "db");
+        let catalog = crate::common::catalog::catalog_from_config(&cfg)
+            .await
+            .unwrap();
+        crate::common::catalog::ensure_namespace(catalog.as_ref(), "db")
+            .await
+            .unwrap();
+        // A table not made by open_eval_table: library retries on, each a minute apart.
+        let schema = Schema::builder()
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::String),
+            ))])
+            .build()
+            .unwrap();
+        let creation = TableCreation::builder()
+            .name("retrying".to_string())
+            .schema(schema)
+            .properties([
+                ("commit.retry.num-retries".to_string(), "4".to_string()),
+                ("commit.retry.min-wait-ms".to_string(), "60000".to_string()),
+                ("commit.retry.max-wait-ms".to_string(), "60000".to_string()),
+                (
+                    "commit.retry.total-timeout-ms".to_string(),
+                    "600000".to_string(),
+                ),
+            ])
+            .build();
+        let base = catalog
+            .create_table(&NamespaceIdent::new("db".into()), creation)
+            .await
+            .unwrap();
+        append(&catalog, &base, file(&base, "a"), false)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(
+            Duration::from_secs(20),
+            append(&catalog, &base, file(&base, "b"), true),
+        )
+        .await
+        .expect("a pinned conflict was retried with backoff");
+        assert!(matches!(got, Err(Failure::Conflict)), "{got:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
