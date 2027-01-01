@@ -467,3 +467,16 @@ fn claude_code_span_without_prompt_keeps_generic_mapping() {
     );
     assert_eq!(io(&sp), (Some("oi-in".into()), Some("oi-out".into())));
 }
+
+#[test]
+fn claude_code_prompt_leaves_output_to_the_generic_mapping() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[
+            ("user_prompt", s("q")),
+            ("output.value", s("ans")),
+            ("input.value", s("oi-in")),
+        ],
+    );
+    assert_eq!(io(&sp), (Some("q".into()), Some("ans".into())));
+}

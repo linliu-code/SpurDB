@@ -854,7 +854,11 @@ fn input_output(span: &Span) -> (Option<Payload<'_>>, Option<Payload<'_>>) {
             other => Payload::Json(other.to_json()),
         })
     };
-    let input = explicit(OBSERVATION_INPUT);
+    let input = explicit(OBSERVATION_INPUT).or_else(|| {
+        (span.scope_name.as_deref() == Some(CLAUDE_CODE_SCOPE))
+            .then(|| explicit(CLAUDE_CODE_PROMPT))
+            .flatten()
+    });
     let output = explicit(OBSERVATION_OUTPUT);
     if input.is_some() && output.is_some() {
         return (input, output);
@@ -960,11 +964,6 @@ fn sdk_input_output(span: &Span) -> (Option<serde_json::Value>, Option<serde_jso
                 o = o.or(go);
             }
             return (i, o);
-        }
-        CLAUDE_CODE_SCOPE => {
-            if let Some(prompt) = get(CLAUDE_CODE_PROMPT) {
-                return (Some(prompt), None);
-            }
         }
         "@flue/opentelemetry" => {
             let i = first(&[
