@@ -172,7 +172,7 @@ Run the command once: a second run stores every span twice. `--seed 2` adds a di
 
 SpurDB stores standard OpenTelemetry traces, so an agent needs no SpurDB-specific code to send them: point its OpenTelemetry exporter at the writer.
 
-**Example: Claude Code.** Claude Code can export a trace for each turn, with a span for every model request and tool call, including the model and token usage. It redacts prompt text and tool inputs by default; add `OTEL_LOG_USER_PROMPTS=1` and `OTEL_LOG_TOOL_DETAILS=1` to store them. It reads these settings at startup, so set them before launching it, or in the `env` block of `~/.claude/settings.json` to trace every session; see Claude Code's [monitoring docs](https://code.claude.com/docs/en/monitoring-usage). Start it with tracing sent to SpurDB:
+**Example: Claude Code.** Claude Code can export a trace for each turn, with a span for every model request and tool call, including the model and token usage. It redacts prompt text, tool inputs and tool output by default; add `OTEL_LOG_USER_PROMPTS=1`, `OTEL_LOG_TOOL_DETAILS=1` and `OTEL_LOG_TOOL_CONTENT=1` to store them. It reads these settings at startup, so set them before launching it, or in the `env` block of `~/.claude/settings.json` to trace every session; see Claude Code's [monitoring docs](https://code.claude.com/docs/en/monitoring-usage). Start it with tracing sent to SpurDB:
 
 ```bash
 CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \

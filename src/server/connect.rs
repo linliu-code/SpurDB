@@ -149,6 +149,7 @@ fn desired(agent: Agent, endpoint: &str, detail: bool) -> Vec<(String, Val)> {
                 s("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &traces),
                 s("OTEL_LOG_USER_PROMPTS", flag),
                 s("OTEL_LOG_TOOL_DETAILS", flag),
+                s("OTEL_LOG_TOOL_CONTENT", flag),
             ]
         }
         Agent::Codex => vec![
@@ -553,7 +554,9 @@ fn stored_detail(agent: Agent, text: &str, path: &Path) -> Option<bool> {
     match agent {
         Agent::ClaudeCode => {
             let prompts = doc.get("OTEL_LOG_USER_PROMPTS")?;
-            (doc.get("OTEL_LOG_TOOL_DETAILS")? == prompts).then_some(())?;
+            for key in ["OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT"] {
+                (doc.get(key)? == prompts).then_some(())?;
+            }
             match prompts {
                 Val::Str(s) if s == "1" => Some(true),
                 Val::Str(s) if s == "0" => Some(false),
@@ -587,7 +590,7 @@ pub(super) async fn run_with(
     let detail = match o.detail {
         Some(d) => d,
         None if ask.interactive() => ask.yes(
-            "Store full prompts and tool details (inputs, commands, file paths)? They are redacted otherwise.",
+            "Store full prompts, tool inputs and tool output (commands, file paths, file contents, command output)? They are redacted otherwise.",
         )?,
         None => match stored_detail(o.agent, &before, &path) {
             Some(d) => {
@@ -658,6 +661,7 @@ fn export_at_risk(kept: &[String], overridden: &[(String, String)]) -> Vec<Strin
     let detail = [
         "OTEL_LOG_USER_PROMPTS",
         "OTEL_LOG_TOOL_DETAILS",
+        "OTEL_LOG_TOOL_CONTENT",
         "otel.log_user_prompt",
         RESOURCE_ATTRIBUTES,
     ];
@@ -844,7 +848,8 @@ mod tests {
         );
         assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "1");
         assert_eq!(env["OTEL_LOG_TOOL_DETAILS"], "1");
-        assert_eq!(env.len(), 11, "{env:?}");
+        assert_eq!(env["OTEL_LOG_TOOL_CONTENT"], "1");
+        assert_eq!(env.len(), 12, "{env:?}");
         let keys: Vec<_> = after.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["model", "env", "hooks"], "key order is preserved");
     }
@@ -990,6 +995,7 @@ mod tests {
         let env = env_of(&p.after);
         assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "0");
         assert_eq!(env["OTEL_LOG_TOOL_DETAILS"], "0");
+        assert_eq!(env["OTEL_LOG_TOOL_CONTENT"], "0");
         let p = merge(
             Agent::Codex,
             &["--detail", "no"],
@@ -1399,6 +1405,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_stored_choice_needs_every_claude_detail_key_to_agree() {
+        let stored = |env: &str| {
+            stored_detail(
+                Agent::ClaudeCode,
+                &format!(r#"{{"env": {{{env}}}}}"#),
+                Path::new("cfg"),
+            )
+        };
+        let all = |v: &str| {
+            format!(
+                r#""OTEL_LOG_USER_PROMPTS": "{v}", "OTEL_LOG_TOOL_DETAILS": "{v}", "OTEL_LOG_TOOL_CONTENT": "{v}""#
+            )
+        };
+        assert_eq!(stored(&all("1")), Some(true));
+        assert_eq!(stored(&all("0")), Some(false));
+        let two = r#""OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1""#;
+        assert_eq!(
+            stored(two),
+            None,
+            "an older two-key yes does not cover tool content"
+        );
+        assert_eq!(
+            stored(&format!(r#"{two}, "OTEL_LOG_TOOL_CONTENT": "0""#)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_detail_question_names_tool_output() {
+        let home = scratch("question");
+        let h = home.to_string_lossy().to_string();
+        let env = move |k: &str| (k == "HOME").then(|| h.clone());
+        let mut ask = Script::new(true, &[false]);
+        run_with(opts(Agent::ClaudeCode, &["--no-check"]), &env, &mut ask)
+            .await
+            .unwrap();
+        assert!(ask.asked[0].contains("tool output"), "{:?}", ask.asked);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[tokio::test]
     async fn a_rerun_without_detail_keeps_the_stored_choice() {
         for (agent, file) in [
@@ -1456,6 +1503,8 @@ mod tests {
         assert!(export_at_risk(&[], &found).contains(&"OTEL_TRACES_EXPORTER".to_string()));
         let detail_only = [("OTEL_LOG_USER_PROMPTS".to_string(), String::new())];
         assert!(export_at_risk(&["otel.log_user_prompt".into()], &detail_only).is_empty());
+        let content = [("OTEL_LOG_TOOL_CONTENT".to_string(), String::new())];
+        assert!(export_at_risk(&["OTEL_LOG_TOOL_CONTENT".into()], &content).is_empty());
         assert_eq!(
             export_at_risk(&["otel.trace_exporter".into()], &[]),
             ["otel.trace_exporter"]
