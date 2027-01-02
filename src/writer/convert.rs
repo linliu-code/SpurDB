@@ -41,7 +41,12 @@ const ENVIRONMENT_KEYS: &[Key] = &[
     "deployment.environment",
 ];
 const USER_KEYS: &[Key] = &["user.id", USER_ID];
-const SESSION_KEYS: &[Key] = &["session.id", SESSION_ID, "gen_ai.conversation.id"];
+const SESSION_KEYS: &[Key] = &[
+    "session.id",
+    SESSION_ID,
+    "gen_ai.conversation.id",
+    "conversation.id",
+];
 const MODEL_KEYS: &[Key] = &[
     OBSERVATION_MODEL,
     "gen_ai.response.model",
@@ -209,9 +214,9 @@ pub fn convert_into<O: RowOut>(span: &Span, written_at_micros: i64, out: &mut O)
         }
     }
 
-    let usage = usage_map(&span.attributes);
+    let (usage, source) = usage_map(&span.attributes);
     if !usage.is_empty() {
-        out.set_i64_map(col::USAGE_DETAILS, promote_usage(&usage));
+        out.set_i64_map(col::USAGE_DETAILS, promote_usage(&usage, source));
         out.set_i64_map(col::PROVIDED_USAGE_DETAILS, usage);
     }
     let cost = cost_map(&span.attributes);
@@ -719,15 +724,22 @@ fn js_string(v: &AnyValue) -> String {
     }
 }
 
-fn usage_map(attrs: &Attrs) -> HashMap<String, i64> {
+#[derive(Clone, Copy)]
+enum UsageSource {
+    Explicit,
+    GenAi,
+}
+
+fn usage_map(attrs: &Attrs) -> (HashMap<String, i64>, UsageSource) {
     if let Some(raw) = attr(attrs, OBSERVATION_USAGE) {
         if let Ok(serde_json::Value::Object(obj)) =
             serde_json::from_str::<serde_json::Value>(&raw.as_column_string())
         {
-            return obj
+            let usage = obj
                 .into_iter()
                 .filter_map(|(k, v)| Some((k, normalize_usage(v.as_f64()?)?)))
                 .collect();
+            return (usage, UsageSource::Explicit);
         }
     }
 
@@ -755,7 +767,7 @@ fn usage_map(attrs: &Attrs) -> HashMap<String, i64> {
     for (_, name, n) in found {
         out.entry(name.to_string()).or_insert(n);
     }
-    out
+    (out, UsageSource::GenAi)
 }
 
 fn normalize_usage(v: f64) -> Option<i64> {
@@ -783,14 +795,23 @@ fn cost_map(attrs: &Attrs) -> HashMap<String, f64> {
         .collect()
 }
 
-/// Adds `total` if absent, summed over every bucket.
-fn promote_usage(provided: &HashMap<String, i64>) -> HashMap<String, i64> {
+/// Adds `total` if absent. GenAI semconv input includes cache and output includes reasoning,
+/// so that total is input + output; explicit buckets are additive and all summed, as are
+/// gen_ai buckets with neither input nor output.
+fn promote_usage(provided: &HashMap<String, i64>, source: UsageSource) -> HashMap<String, i64> {
     let mut out = provided.clone();
     if !out.contains_key("total") {
-        out.insert(
-            "total".into(),
-            provided.values().fold(0i64, |a, b| a.saturating_add(*b)),
-        );
+        let sides: Vec<i64> = ["input", "output"]
+            .iter()
+            .filter_map(|k| provided.get(*k).copied())
+            .collect();
+        let total = match source {
+            UsageSource::GenAi if !sides.is_empty() => {
+                sides.iter().fold(0i64, |a, b| a.saturating_add(*b))
+            }
+            _ => provided.values().fold(0i64, |a, b| a.saturating_add(*b)),
+        };
+        out.insert("total".into(), total);
     }
     out
 }

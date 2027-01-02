@@ -550,6 +550,65 @@ fn client_supplied_usage_total_is_never_overwritten() {
     assert_eq!(usage(&s).get("total"), Some(&999));
 }
 
+// OTel GenAI semconv: cache_* are subsets of input_tokens, reasoning of output_tokens.
+#[test]
+fn gen_ai_usage_total_counts_cached_input_once() {
+    let codex = minimal(vec![
+        ("gen_ai.usage.input_tokens", AnyValue::Int(11722)),
+        ("gen_ai.usage.cache_read.input_tokens", AnyValue::Int(9344)),
+        ("gen_ai.usage.cache_write.input_tokens", AnyValue::Int(0)),
+        ("gen_ai.usage.output_tokens", AnyValue::Int(45)),
+    ]);
+    assert_eq!(usage(&codex).get("total"), Some(&11767));
+
+    let claude_code = minimal(vec![
+        ("gen_ai.usage.input_tokens", AnyValue::Int(149877)),
+        (
+            "gen_ai.usage.cache_read.input_tokens",
+            AnyValue::Int(149219),
+        ),
+        ("gen_ai.usage.cache_write.input_tokens", AnyValue::Int(656)),
+        ("gen_ai.usage.output_tokens", AnyValue::Int(1773)),
+        ("gen_ai.usage.reasoning.output_tokens", AnyValue::Int(715)),
+    ]);
+    let u = usage(&claude_code);
+    assert_eq!(u.get("total"), Some(&151650));
+    assert_eq!(u.get("cache_read.input"), Some(&149219));
+    assert_eq!(u.get("reasoning.output"), Some(&715));
+    match col(&claude_code, "provided_usage_details") {
+        Some(Value::I64Map(p)) => assert!(!p.contains_key("total"), "{p:?}"),
+        other => panic!("expected provided_usage_details map, got {other:?}"),
+    }
+}
+
+#[test]
+fn gen_ai_usage_total_counts_a_missing_side_as_zero() {
+    let s = minimal(vec![
+        ("gen_ai.usage.input_tokens", AnyValue::Int(30)),
+        ("gen_ai.usage.cache_read.input_tokens", AnyValue::Int(20)),
+    ]);
+    assert_eq!(usage(&s).get("total"), Some(&30));
+}
+
+#[test]
+fn gen_ai_usage_total_without_input_or_output_sums_the_rest() {
+    let s = minimal(vec![
+        ("gen_ai.usage.cache_read.input_tokens", AnyValue::Int(20)),
+        ("gen_ai.usage.reasoning.output_tokens", AnyValue::Int(7)),
+    ]);
+    assert_eq!(usage(&s).get("total"), Some(&27));
+}
+
+#[test]
+fn gen_ai_usage_total_keeps_a_provided_total() {
+    let s = minimal(vec![
+        ("gen_ai.usage.input_tokens", AnyValue::Int(10)),
+        ("gen_ai.usage.output_tokens", AnyValue::Int(5)),
+        ("gen_ai.usage.total_tokens", AnyValue::Int(999)),
+    ]);
+    assert_eq!(usage(&s).get("total"), Some(&999));
+}
+
 #[test]
 fn usage_values_are_normalized() {
     let s = minimal(vec![(

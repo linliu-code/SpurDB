@@ -309,7 +309,7 @@ fn with_derived(body: &str) -> String {
     let derived = [
         first_number(usage, USAGE_INPUT_KEYS),
         first_number(usage, USAGE_OUTPUT_KEYS),
-        total_number(usage),
+        total_number("usage_details"),
         total_number(cost),
     ];
     let cols: Vec<String> = derived

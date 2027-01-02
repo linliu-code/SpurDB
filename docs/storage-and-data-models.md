@@ -126,7 +126,7 @@ SpurDB maintains schema versions for the trace table. The current build supports
 | `scope_version` | — | string | OTLP instrumentation scope version |
 | `service_name` | — | string | *resource* `service.name` |
 | `service_version` | — | string | *resource* `service.version` |
-| `session_id` | — | string | `session.id`, else `trace.session.id`, else `gen_ai.conversation.id` |
+| `session_id` | — | string | `session.id`, else `trace.session.id`, else `gen_ai.conversation.id`, else `conversation.id` (Codex thread id) |
 | `status_message` | — | string | `trace.observation.status_message`, else the OTLP status message |
 | `tags` | — | list&lt;string&gt; | `trace.tags` array; elements are converted to strings and retain their original order |
 | `telemetry_sdk_language` | — | string | *resource* `telemetry.sdk.language` |
@@ -134,7 +134,7 @@ SpurDB maintains schema versions for the trace table. The current build supports
 | `telemetry_sdk_version` | — | string | *resource* `telemetry.sdk.version` |
 | `trace_name` | — | string | `trace.name` |
 | `type` | — | string | Span category from a recognized `trace.observation.type` value (case-insensitive), then supported SDK inference, then specific model attributes; otherwise `SPAN`. An unsupported explicit type falls through to inference. |
-| `usage_details` | — | json | `provided_usage_details` plus `total` when absent, summed across all buckets with int64 saturation |
+| `usage_details` | — | json | `provided_usage_details` plus `total` when absent, with int64 saturation: from the explicit JSON object, the sum of all buckets; from `gen_ai.usage.*`, `input` + `output` (a missing side counts 0; with neither, the sum of all buckets), because semconv input already includes cached tokens and output includes reasoning |
 | `user_id` | — | string | `user.id`, else `trace.user.id` |
 | `version` | — | string | `trace.version`, else *resource* `service.version` |
 | `input` | — | string | Explicit `trace.observation.input`, SDK-specific prompt mapping, then `gen_ai.user.message` / `gen_ai.system.message` span events; strings are stored verbatim, other values as JSON text (OTLP bytes become hex text). An explicit input overrides SDK input independently of output. |
@@ -171,7 +171,7 @@ The query service exposes the 43 stored V1 columns plus these four nullable `dou
 |---|---|---|
 | `usage_input` | double | First numeric `input`, `prompt_tokens` or `input_tokens` in `provided_usage_details` |
 | `usage_output` | double | First numeric `output`, `completion_tokens` or `output_tokens` in `provided_usage_details` |
-| `usage_total` | double | Numeric `total` in `provided_usage_details`, otherwise the sum of its numeric fields |
+| `usage_total` | double | Numeric `total` in `usage_details`, otherwise the sum of its numeric fields |
 | `cost_total` | double | Numeric `total` in `provided_cost_details`, otherwise the sum of its numeric fields; no model-price lookup |
 
 Missing, empty, non-object or malformed JSON gives null totals.

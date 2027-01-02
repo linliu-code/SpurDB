@@ -347,10 +347,25 @@ fn session_id_prefers_session_id_then_trace_session_then_conversation() {
         ("session.id", "a"),
         ("trace.session.id", "b"),
         ("gen_ai.conversation.id", "c"),
+        ("conversation.id", "d"),
     ];
     assert_eq!(text(&converted(&span_with(&all)), "session_id"), "a");
     assert_eq!(text(&converted(&span_with(&all[1..])), "session_id"), "b");
     assert_eq!(text(&converted(&span_with(&all[2..])), "session_id"), "c");
+    assert_eq!(text(&converted(&span_with(&all[3..])), "session_id"), "d");
+}
+
+#[test]
+fn codex_conversation_id_is_the_session_verbatim() {
+    let id = "01a2d374-4f49-7d31-90f8-1e40f3eed7d1";
+    let c = converted(&span_with(&[("conversation.id", id), ("thread.id", "7")]));
+    assert_eq!(text(&c, "session_id"), id);
+    let attrs = str_map(&c, "attributes");
+    assert!(!attrs.contains_key("conversation.id"), "{attrs:?}");
+    assert_eq!(
+        attrs["thread.id"], "7",
+        "the OS thread number is not a session"
+    );
 }
 
 #[test]

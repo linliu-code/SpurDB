@@ -2243,6 +2243,7 @@ async fn derived_columns_are_null_for_malformed_json() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     conn.execute_batch(&format!(
         "COPY (SELECT * REPLACE (CASE span_id {arms} END AS provided_usage_details, \
+         CASE span_id {arms} END AS usage_details, \
          CASE span_id {arms} END AS provided_cost_details) FROM read_parquet('{}', hive_partitioning = false)) \
          TO '{}' (FORMAT parquet)",
         src.display(),
@@ -2253,6 +2254,65 @@ async fn derived_columns_are_null_for_malformed_json() {
     let engine = parquet_engine(&dir).await;
     let want: Vec<_> = ids.iter().map(|id| (*id, [None; 4])).collect();
     assert_derived(&derived_of(&engine).await, &want);
+}
+
+fn flush_codex_gen_ai_span(dir: &std::path::Path) {
+    use spurdb::writer::arrow_batch::ColumnWriter;
+    use spurdb::writer::otlp::AnyValue;
+    use support::TestParquetWriter;
+    let mut sp = span("codex");
+    sp.attributes = HashMap::from_iter([
+        ("gen_ai.usage.input_tokens".into(), AnyValue::Int(11722)),
+        (
+            "gen_ai.usage.cache_read.input_tokens".into(),
+            AnyValue::Int(9344),
+        ),
+        ("gen_ai.usage.output_tokens".into(), AnyValue::Int(45)),
+    ]);
+    let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+    for (k, v) in convert(&sp, 1_000).record.columns.iter() {
+        w.set(k, v);
+    }
+    w.end_row();
+    let mut sink = TestParquetWriter::new(dir);
+    sink.append_batches(&[w.finish().expect("finish").expect("rows")])
+        .expect("append");
+    sink.flush().expect("flush");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derived_usage_total_reads_the_stored_total() {
+    let dir = tempdir("derived-gen-ai");
+    flush_codex_gen_ai_span(&dir);
+    let got = derived_of(&parquet_engine(&dir).await).await;
+    assert_derived(
+        &got,
+        &[("codex", [Some(11722.0), Some(45.0), Some(11767.0), None])],
+    );
+}
+
+/// A row written before the gen_ai total fix stored the sum of every bucket, which the read keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn derived_usage_total_of_a_legacy_row_is_its_stored_total() {
+    let dir = tempdir("derived-legacy");
+    flush_codex_gen_ai_span(&dir);
+    let src = parquet_files(&dir).pop().expect("a file");
+    let out = src.parent().unwrap().join("traces-legacy.parquet");
+    let legacy = r#"{"cache_read.input":9344,"input":11722,"output":45,"total":21111}"#;
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "COPY (SELECT * REPLACE ('{legacy}' AS usage_details) \
+         FROM read_parquet('{}', hive_partitioning = false)) TO '{}' (FORMAT parquet)",
+        src.display(),
+        out.display()
+    ))
+    .unwrap();
+    std::fs::remove_file(&src).unwrap();
+    let got = derived_of(&parquet_engine(&dir).await).await;
+    assert_derived(
+        &got,
+        &[("codex", [Some(11722.0), Some(45.0), Some(21111.0), None])],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
